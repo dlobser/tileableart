@@ -1,0 +1,43 @@
+html, body, #root { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; color: #eee; }
+canvas { display: block; }
+
+#crosshair {
+  position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px;
+  border-radius: 50%; background: rgba(255,255,255,.75); pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(0,0,0,.5); transition: transform .1s, background .1s;
+}
+#crosshair.hot { transform: scale(2.2); background: #6cf; }
+
+#hint {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); padding: 6px 14px;
+  border-radius: 999px; background: rgba(0,0,0,.45); color: #ddd; font-size: 13px;
+  pointer-events: none; white-space: nowrap;
+}
+
+#overlay {
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,.45); cursor: pointer;
+}
+#overlay.hidden { display: none; }
+#overlay .card { max-width: 440px; padding: 28px 32px; background: rgba(20,20,24,.85); border-radius: 14px; line-height: 1.55; }
+#overlay h1 { margin: 0 0 10px; font-size: 20px; font-weight: 600; }
+#overlay kbd { background: #333; border-radius: 4px; padding: 1px 6px; font-size: 12px; }
+.muted { color: #999; font-size: 13px; }
+.warn { margin-top: 8px; color: #f3c46b; font-size: 13px; }
+.bake { margin: 8px 0; }
+.bake .bar { height: 4px; background: #333; border-radius: 2px; overflow: hidden; margin-top: 4px; }
+.bake .bar div { height: 100%; background: #3d8bff; transition: width .2s; }
+
+#drop { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 24px; background: rgba(0,80,160,.4); pointer-events: none; }
+
+#settings {
+  position: fixed; top: 0; right: 16px; width: 280px; background: rgba(18,18,22,.92);
+  font-size: 12px; border-radius: 0 0 8px 8px; z-index: 10;
+}
+#settings .title { width: 100%; text-align: left; background: none; border: 0; color: #eee; padding: 6px 10px; font: inherit; cursor: pointer; }
+#settings .body { padding: 4px 10px 10px; }
+#settings .row { display: grid; grid-template-columns: 110px 1fr 36px; align-items: center; gap: 6px; margin: 3px 0; }
+#settings .row input[type=checkbox] { justify-self: start; }
+#settings output { text-align: right; color: #9ab; }
+#settings .buttons { display: flex; gap: 6px; margin-top: 8px; }
+#settings button:not(.title) { flex: 1; background: #2a2e36; color: #eee; border: 0; border-radius: 4px; padding: 5px; cursor: pointer; font: inherit; }
