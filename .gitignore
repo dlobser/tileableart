@@ -1,3 +1,6 @@
 # Large build outputs (too big for GitHub)
 wegotogether/vr/webApp/Release/WGB_web_v2.js
 wegotogether/vr/build/*.apk
+
+# Cloudflare CLI dependencies for the unlock Worker (see worker/README.md)
+worker/node_modules/

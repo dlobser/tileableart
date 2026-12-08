@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<link rel="icon" href="data:,">
+<title>Tileable Art: generator test harness</title>
+<style>
+  body { margin: 0; background: #101113; color: #d8d8d6; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+  #view { display: block; image-rendering: auto; max-width: 100%; }
+  pre { white-space: pre-wrap; padding: 10px 12px; margin: 0; }
+  .bad { color: #ff8a8a; }
+</style>
+</head>
+<body>
+<canvas id="gl" width="16" height="16" style="display:none"></canvas>
+<canvas id="view" width="16" height="16"></canvas>
+<pre id="result">running...</pre>
+<script type="module" src="harness.js"></script>
+</body>
+</html>

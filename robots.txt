@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /app/dev/
+
+Sitemap: https://tileableart.com/sitemap.xml

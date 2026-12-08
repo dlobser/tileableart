@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy: Tileable Art</title>
+<meta name="description" content="How Tileable Art handles your images and data: everything is generated in your browser, nothing you make is uploaded, and payments for the unlock are handled by Stripe.">
+<link rel="canonical" href="https://tileableart.com/privacy.html">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a0a0a'/%3E%3Cpath d='M16 3v26M3 16h26' stroke='%23fff' stroke-opacity='.35' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='7.5' fill='none' stroke='%23ff7a3d' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app/css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="wordmark" href="./" aria-label="Tileable Art, back to the studio">
+    <svg class="mark" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+      <rect width="32" height="32" rx="6" fill="#0a0a0a"/>
+      <path d="M16 3v26M3 16h26" stroke="#fff" stroke-opacity=".35" stroke-width="1.5"/>
+      <circle cx="16" cy="16" r="7.5" fill="none" stroke="#ff7a3d" stroke-width="3"/>
+    </svg>
+    <span class="wordmark-text">Tileable Art<span>Seamless texture generator</span></span>
+  </a>
+  <nav class="site-nav" aria-label="Sections">
+    <a href="./#studio">Create</a>
+    <a href="./#library">Library</a>
+    <a href="./#how">How it works</a>
+    <a href="./#tools">Our Other Tools</a>
+  </nav>
+</header>
+
+<main class="page">
+  <span class="small-heading">Privacy</span>
+  <h1>Your images stay with you.</h1>
+  <p class="lede">Tileable Art runs entirely in your browser. The short version: nothing you drop in or make here is sent to us, and we have no accounts, no sign-up and no database.</p>
+
+  <h2>Your images and textures</h2>
+  <p>When you drop, paste or choose an image, it is read by your own browser and processed on your own graphics card. It is never uploaded. The textures you generate and download are created on your device and are not stored or seen by us.</p>
+
+  <h2>What is kept on your device</h2>
+  <p>To be convenient, the site remembers a few things in your browser's local storage: the settings of the last texture you were working on (not your image), the download size and format you last used, whether you have already seen a couple of on-screen hints, and your unlock key if you have one. You can erase all of it at any time by clearing this site's data in your browser. None of it is sent anywhere.</p>
+
+  <h2>Buying the unlock</h2>
+  <p>Downloads at 256 and 512 pixels are free. Larger sizes need a one-time unlock, which is sold through Stripe. To buy it you leave this site for Stripe's checkout page, and what you enter there (your email address, your card or other payment details, your billing country) goes to Stripe under the <a href="https://stripe.com/privacy" rel="noopener">Stripe Privacy Policy</a>. We never see your card number. Stripe gives us a record of the sale, such as your email address, the amount and the country, which we use only for support, refunds and accounting.</p>
+  <p>After paying you are sent back here with a reference to that checkout. The site sends the reference to a small unlock service that we run on Cloudflare Workers. The service asks Stripe whether the payment went through and answers with an unlock key. The key is kept in your browser's local storage so the unlock lasts, and it says nothing about you. If you type in a key or a gift code, that text is sent to the same service to be checked. The service keeps no database of buyers, keys or codes.</p>
+
+  <h2>Other services</h2>
+  <p>The site's typeface is loaded from Google Fonts, the site itself is hosted on GitHub Pages, and the unlock service runs on Cloudflare. Like any web host, these services receive your IP address and basic browser information when your browser requests something from them, and they may keep logs for security and operations. See the <a href="https://policies.google.com/privacy" rel="noopener">Google Privacy Policy</a>, the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement" rel="noopener">GitHub Privacy Statement</a> and the <a href="https://www.cloudflare.com/privacypolicy/" rel="noopener">Cloudflare Privacy Policy</a>.</p>
+  <p>There are no ads, and we do not use analytics or tracking scripts.</p>
+
+  <h2>Children</h2>
+  <p>The site is a general-purpose design tool and is not directed at children under 13.</p>
+
+  <h2>Changes</h2>
+  <p>If this policy changes, the new version will be posted on this page. Last updated December 2026.</p>
+  <p id="contact" hidden></p>
+</main>
+
+<footer class="site-footer">
+  <a class="wordmark" href="./">Tileable Art<span>Seamless texture generator</span></a>
+  <nav class="footer-nav" aria-label="Footer">
+    <a href="./#studio">Create</a>
+    <a href="./#library">Library</a>
+    <a href="./#tools">Our Other Tools</a>
+  </nav>
+  <div class="footer-note">&copy; 2026 Tileable Art</div>
+</footer>
+
+<script type="module">
+  import { CONFIG } from './app/js/config.js';
+  if (CONFIG.contactEmail) {
+    const p = document.getElementById('contact');
+    p.append('Questions about this policy or about a purchase: ');
+    const a = document.createElement('a');
+    a.href = 'mailto:' + CONFIG.contactEmail;
+    a.textContent = CONFIG.contactEmail;
+    p.append(a, '.');
+    p.hidden = false;
+  }
+</script>
+</body>
+</html>

@@ -1,1 +1,350 @@
-tileableart
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tileable Art: seamless texture generator. Make any image tile.</title>
+<meta name="description" content="Seamless texture generator. Drop in any image and get it back perfectly tileable, or generate wood, marble, brick, grass, fabric and noise from scratch. Crop, adjust and blur without ever making a seam, then export up to 8K with normal and height maps. Runs in your browser; your images never leave your device.">
+<link rel="canonical" href="https://tileableart.com/">
+<meta name="theme-color" content="#ffffff">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tileable Art">
+<meta property="og:title" content="Tileable Art: make any image tile">
+<meta property="og:description" content="Drop in a photo and get it back seamless, or generate textures from scratch. Free to use, private, up to 8K.">
+<meta property="og:url" content="https://tileableart.com/">
+<meta name="twitter:card" content="summary">
+
+
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a0a0a'/%3E%3Cpath d='M16 3v26M3 16h26' stroke='%23fff' stroke-opacity='.35' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='7.5' fill='none' stroke='%23ff7a3d' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app/css/style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebApplication",
+  "name": "Tileable Art",
+  "url": "https://tileableart.com/",
+  "applicationCategory": "DesignApplication",
+  "operatingSystem": "Any",
+  "browserRequirements": "Requires WebGL 2",
+  "description": "Seamless texture generator: turn any image into a tileable texture or generate procedural materials, and export up to 8K with normal and height maps.",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
+</head>
+<body>
+
+<header class="site-header" id="top">
+  <a class="wordmark" href="#studio" aria-label="Tileable Art, back to the studio">
+    <svg class="mark" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+      <rect width="32" height="32" rx="6" fill="#0a0a0a"/>
+      <path d="M16 3v26M3 16h26" stroke="#fff" stroke-opacity=".35" stroke-width="1.5"/>
+      <circle cx="16" cy="16" r="7.5" fill="none" stroke="#ff7a3d" stroke-width="3"/>
+    </svg>
+    <span class="wordmark-text">Tileable Art<span>Seamless texture generator</span></span>
+  </a>
+  <nav class="site-nav" aria-label="Sections">
+    <a href="#studio">Create</a>
+    <a href="#library">Library</a>
+    <a href="#how">How it works</a>
+    <a href="#tools">Our Other Tools</a>
+  </nav>
+</header>
+
+<main>
+
+<!-- ============================================================ studio -->
+<section class="studio" id="studio">
+  <div class="studio-intro">
+    <h1>Make any image tile.</h1>
+    <p>Drop in a photo and get it back seamless, or grow wood, stone, brick, fabric and noise from nothing. <span data-paid>Free at 512 px, <span data-price>$5</span> once for everything up to 8K. Private.</span><span data-free>Free, private, up to 8K.</span></p>
+  </div>
+
+  <div class="wb" id="wb">
+    <div class="wb-bar">
+      <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="title">Studio <b id="bar-name"></b></div>
+      <div class="spacer"></div>
+      <div class="seg" id="seg-mode" role="group" aria-label="Preview layout">
+        <button type="button" data-mode="tiled" class="on" title="Show the texture repeating in every direction">Tiled</button>
+        <button type="button" data-mode="single" title="Show one tile on its own">Single</button>
+      </div>
+      <button type="button" class="btn" id="btn-seams" aria-pressed="false" title="Outline where one tile ends and the next begins">Tile edges</button>
+      <div class="seg" id="seg-map" role="group" aria-label="Map shown">
+        <button type="button" data-map="color" class="on">Colour</button>
+        <button type="button" data-map="normal" title="Normal map, for lighting in 3D">Normal</button>
+        <button type="button" data-map="height" title="Height map, for displacement">Height</button>
+        <button type="button" data-map="lit" title="Preview of the surface under a light">Lit</button>
+      </div>
+      <div class="seg" id="seg-zoom" role="group" aria-label="Zoom">
+        <button type="button" data-zoom="out" aria-label="Zoom out">&minus;</button>
+        <button type="button" data-zoom="reset" title="Reset the view">Fit</button>
+        <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
+      </div>
+      <button type="button" class="btn" id="btn-link" title="Copy a link that reopens this exact texture">Copy link</button>
+    </div>
+
+    <div class="wb-body">
+      <!-- left: where the texture comes from -->
+      <aside class="pane pane-left" aria-label="Sources">
+        <div class="pane-fixed">
+          <div class="ph">Your image</div>
+          <label class="drop" id="dropzone" for="file">
+            <b>Drop an image here</b>
+            or click to choose one. It never leaves your device.
+          </label>
+          <div class="source" id="source" hidden>
+            <canvas id="src-thumb" width="112" height="112" aria-hidden="true"></canvas>
+            <div class="t"><b id="src-name"></b><small id="src-info"></small></div>
+            <label class="btn" for="file" title="Use a different image">Replace</label>
+            <button type="button" class="btn icon" id="src-remove" title="Remove the image" aria-label="Remove the image">&times;</button>
+          </div>
+          <div class="src-crop" id="src-crop" hidden>
+            <div class="row">
+              <button type="button" class="btn" id="crop-toggle" aria-expanded="false" aria-controls="crop-editor" title="Use only part of the image. The crop stays editable.">Crop</button>
+              <span class="crop-info" id="crop-info"></span>
+            </div>
+            <div id="crop-editor" hidden></div>
+          </div>
+          <div id="src-settings" hidden></div>
+          <div class="note" id="samples" hidden></div>
+          <input type="file" id="file" accept="image/*" hidden>
+        </div>
+        <div class="pane-scroll" id="rail-scroll">
+          <div id="techniques-wrap" hidden>
+            <div class="ph big">Make it tile</div>
+            <div id="techniques"></div>
+          </div>
+          <div class="ph big">Library</div>
+          <input class="inp" id="lib-search" type="search" placeholder="Search textures" aria-label="Search the texture library" autocomplete="off">
+          <div class="chips" id="lib-chips" role="group" aria-label="Categories"></div>
+          <div id="lib-rail"></div>
+        </div>
+      </aside>
+
+      <!-- centre: the texture -->
+      <div class="stage" id="stage">
+        <canvas id="view" tabindex="0" aria-label="Texture preview. Drag to pan, scroll to zoom."></canvas>
+        <div class="hud" id="hud-info"></div>
+        <div class="hud hud-r" id="hud-zoom"></div>
+        <div class="hud hud-hint" id="hud-hint">Drag to pan &middot; scroll to zoom &middot; double-click to reset</div>
+        <div class="stage-progress" id="progress" hidden><div></div><span></span></div>
+        <div class="stage-msg" id="stage-load">
+          <div class="spinner" aria-hidden="true"></div>
+          <p>Loading the studio…</p>
+        </div>
+        <div class="stage-msg" id="stage-need" hidden>
+          <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true"><rect x="6" y="9" width="36" height="30" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6 31l9-9 8 8 6-6 13 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="31" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <h3 id="need-title">Drop an image to make it tile</h3>
+          <p>JPG, PNG or WebP. It is processed on your own graphics card and never uploaded.</p>
+          <label class="btn primary big" for="file">Choose an image</label>
+          <p class="note" id="need-samples" hidden></p>
+        </div>
+        <div class="stage-msg" id="stage-error" hidden>
+          <h3>That did not work</h3>
+          <p id="error-text"></p>
+        </div>
+      </div>
+
+      <!-- right: controls -->
+      <aside class="pane pane-right" aria-label="Controls">
+        <div class="tabs" id="tabs" role="tablist" aria-label="Controls">
+          <button type="button" role="tab" id="tabbtn-texture" aria-controls="tab-texture" aria-selected="true">Texture</button>
+          <button type="button" role="tab" id="tabbtn-effects" aria-controls="tab-effects" aria-selected="false" tabindex="-1">Post effects<i class="tab-dot" id="fx-dot" title="Effects have been changed" hidden></i></button>
+        </div>
+        <div class="pane-scroll" id="controls-scroll">
+          <div id="tab-texture" role="tabpanel" aria-labelledby="tabbtn-texture">
+            <div class="gen-head">
+              <div class="gen-kind" id="gen-kind"></div>
+              <h2 id="gen-name">&nbsp;</h2>
+              <p id="gen-desc"></p>
+              <div class="row">
+                <button type="button" class="btn" id="btn-shuffle" title="Same settings, new random arrangement">Shuffle</button>
+                <button type="button" class="btn" id="btn-mutate" title="Nudge every setting a little">Randomize</button>
+                <button type="button" class="btn" id="btn-reset" title="Put this texture's own settings back. Post effects are reset on their own tab.">Reset</button>
+              </div>
+            </div>
+            <div id="params"></div>
+          </div>
+          <div id="tab-effects" role="tabpanel" aria-labelledby="tabbtn-effects" hidden>
+            <div class="fx-head">
+              <p>Applied on top of the texture, in the preview and in every size you download. The blur wraps around the tile, so it never makes a seam.</p>
+              <div class="row">
+                <button type="button" class="btn" id="btn-fx-reset" title="Back to the effects this texture started with" disabled>Reset effects</button>
+              </div>
+            </div>
+            <div id="post"></div>
+            <div class="field toggle fx-keep">
+              <label for="fx-keep" title="Carry the effects you have changed over to the next texture you open">Keep for the next texture</label>
+              <label class="switch"><input type="checkbox" id="fx-keep"><i></i></label>
+            </div>
+          </div>
+        </div>
+        <div class="pane-fixed export" id="export"></div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ library -->
+<section class="block" id="library">
+  <span class="small-heading"><span class="n">01</span>Library</span>
+  <div class="intro">
+    <div>
+      <h2>Ready-made textures, none of them stored.</h2>
+      <p>Every texture below is drawn live by your graphics card from a few lines of maths. Pick one, change anything about it, and download it at any size. No two downloads need to be the same.</p>
+    </div>
+    <ul>
+      <li><b>Sizes</b> 256 to 8192 pixels, always a power of two</li>
+      <li><b>Maps</b> Colour, normal and height from the same texture</li>
+      <li><b>Effects</b> Colour, levels and a blur that never leaves a seam</li>
+      <li><b>Formats</b> PNG, JPG or WebP, 16-bit height on request</li>
+      <li data-paid><b>Price</b> 256 and 512 px are free; <span data-price>$5</span> once unlocks the rest</li>
+      <li><b>Licence</b> Yours to use anywhere, no credit needed</li>
+    </ul>
+  </div>
+  <div id="showcase" class="showcase"></div>
+</section>
+
+<!-- ============================================================ how it works -->
+<section class="block" id="how">
+  <span class="small-heading"><span class="n">02</span>From your image</span>
+  <div class="intro">
+    <div>
+      <h2>Several ways to make a photo repeat.</h2>
+      <p>A photo of gravel, bark or fabric almost never lines up with itself. Each technique below rebuilds your image so the right edge flows into the left and the bottom into the top, and each suits a different kind of picture. Try them all: every one is a click.</p>
+    </div>
+    <ul>
+      <li><b>Private</b> Your image is processed on your device and never uploaded</li>
+      <li><b>Crop</b> Use any part of the picture, and change your mind later</li>
+      <li><b>Even light</b> Shadows and hot spots are flattened before tiling</li>
+      <li><b>Any shape</b> Wide, tall or square photos all work</li>
+      <li><b>Checked</b> Every result repeats exactly, to the pixel</li>
+    </ul>
+  </div>
+  <div class="frames" id="how-image"></div>
+</section>
+
+<section class="block" id="scratch">
+  <span class="small-heading"><span class="n">03</span>From scratch</span>
+  <div class="intro">
+    <div>
+      <h2>Or build one from nothing.</h2>
+      <p>Procedural tools make textures out of rules instead of photographs: layered noise, bricks laid by space-filling algorithms, packed stones, thousands of particles that draw as they move. Because they are maths, they are sharp at every size and endlessly variable.</p>
+    </div>
+    <ul>
+      <li><b>Seeds</b> One click gives a new arrangement of the same material</li>
+      <li><b>Live</b> Every slider updates the preview as you drag</li>
+      <li><b>Shareable</b> Copy a link that reopens the exact texture</li>
+    </ul>
+  </div>
+  <div class="tool-cards" id="how-tools"></div>
+</section>
+
+<!-- ============================================================ other tools -->
+<div class="dark-band">
+  <section class="block" id="tools">
+    <span class="small-heading"><span class="n">04</span>Our Other Tools</span>
+    <div class="intro">
+      <div>
+        <h2>More things that make things.</h2>
+        <p>Tileable Art is one of a family of small creative tools. They are all free to try and most run entirely in your browser.</p>
+      </div>
+    </div>
+    <div class="frames" id="tools-featured"></div>
+    <div class="tool-list" id="tools-more"></div>
+  </section>
+</div>
+
+<!-- ============================================================ faq -->
+<section class="block" id="faq">
+  <span class="small-heading">Questions</span>
+  <div class="faq">
+    <details>
+      <summary>What is a tileable texture?</summary>
+      <p>An image whose right edge continues into its left edge and whose bottom continues into its top, so it can be repeated across a surface of any size without visible joins. They are also called seamless textures. Game engines, 3D renderers, websites, wallpaper and fabric printing all depend on them.</p>
+    </details>
+    <details>
+      <summary>Are my images uploaded anywhere?</summary>
+      <p>No. Everything happens in your browser, on your own graphics card. The image you drop in is never sent to a server, and nothing you make is stored by us.</p>
+    </details>
+    <details>
+      <summary>Can I use the textures commercially?</summary>
+      <p>Yes. Textures you generate here are yours to use in any project, personal or commercial, with no credit required. If you start from an image, make sure you have the right to use that image.</p>
+    </details>
+    <details>
+      <summary>Which technique should I use for my photo?</summary>
+      <p>For fine, even surfaces such as sand, concrete, grass or fur, start with <b>Stochastic</b> or <b>Stamps</b>: they hide repetition best. For surfaces with larger shapes such as pebbles or leaves, try <b>Quilt</b>, which keeps whole pieces of the photo intact. To keep the picture recognisable, use <b>Edge blend</b>. For ornaments and kaleidoscopes, use <b>Symmetry</b>.</p>
+    </details>
+    <details>
+      <summary>Can I use only part of my photo, or adjust the result?</summary>
+      <p>Yes. Once your image is in, press <b>Crop</b> and drag the box over the part you want. The texture follows as you drag, and the crop stays editable, so you can move it again whenever you like. The <b>Post effects</b> tab works on any texture: brightness, contrast, saturation, hue and levels, plus a blur that wraps around the edges of the tile, so it never leaves a seam. Mix the blurred layer back over the sharp one to soften, glow, sharpen or even out a texture.</p>
+    </details>
+    <details>
+      <summary>What sizes and formats can I download?</summary>
+      <p>Any power of two from 256 to 8192 pixels, as PNG, JPG or WebP. Besides the colour texture you can download a normal map and a height map made from the same surface, with an optional 16-bit height map for displacement.</p>
+    </details>
+    <details data-paid>
+      <summary>What is free, and what does the unlock cost?</summary>
+      <p>Everything in the studio is free to use, and downloads at 256 and 512 pixels are free with every map and format. One payment of <span data-price>$5</span> unlocks every larger size, from 1K to 8K, for good. There is no account and no subscription. Payment is handled by Stripe.</p>
+    </details>
+    <details data-paid>
+      <summary>I have paid. How do I unlock another browser or device?</summary>
+      <p>After paying you are shown an unlock key. In the download panel choose <b>I have a key</b> and enter it. The same key works on every browser and device you use, and again after you clear your browser data. You can see your key at any time under <b>Show my key</b> in the download panel.</p>
+    </details>
+    <details>
+      <summary>Does it work on a phone or tablet?</summary>
+      <p>Yes, on any current browser with WebGL 2. Very large downloads need a lot of memory, so on a phone 2K or 4K is a safer choice than 8K.</p>
+    </details>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <a class="wordmark" href="#studio">Tileable Art<span>Seamless texture generator</span></a>
+  <nav class="footer-nav" aria-label="Footer">
+    <a href="#studio">Create</a>
+    <a href="#library">Library</a>
+    <a href="#how">How it works</a>
+    <a href="#tools">Our Other Tools</a>
+    <a href="#studio" id="unlock-link" hidden>Unlock full resolution</a>
+    <a href="privacy.html">Privacy</a>
+    <a id="support-link" hidden target="_blank" rel="noopener"></a>
+  </nav>
+  <div class="footer-note">&copy; <span id="year">2026</span> Tileable Art. Everything is generated in your browser.</div>
+</footer>
+
+<div class="drop-veil" id="drop-veil" hidden>
+  <div>
+    <b>Drop your image</b>
+    <span>It stays on your device</span>
+  </div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<noscript><div class="noscript">Tileable Art needs JavaScript and WebGL 2 to draw textures. Please enable JavaScript and reload.</div></noscript>
+<script type="module" src="app/js/main.js"></script>
+<script>
+  /* Says why nothing happens when the page is opened straight from a file, or when the scripts never start. */
+  (function () {
+    var box = document.getElementById('stage-load');
+    function say(title, text) {
+      if (!box || box.hidden) return;
+      box.innerHTML = '<h3></h3><p></p>';
+      box.firstChild.textContent = title;
+      box.lastChild.textContent = text;
+    }
+    if (location.protocol === 'file:') {
+      say('Open this page through a web server', 'Browsers do not run it straight from a file. In the project folder run "node app/dev/serve.mjs", then open http://localhost:8124');
+    } else {
+      setTimeout(function () {
+        if (!window.tileable) say('The studio did not start', 'A script may have been blocked, or this browser is too old for the page. Try reloading, or use a current version of Chrome, Edge, Firefox or Safari.');
+      }, 15000);
+    }
+  })();
+</script>
+</body>
+</html>
