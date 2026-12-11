@@ -38,7 +38,7 @@ export function slider(parent, label, opts, get, set) {
   const range = h('input', { type: 'range', min: log ? 0 : min, max: log ? R : max, step: log ? 1 : step });
   const num = h('input', { type: 'number', step: opts.int ? 1 : 'any', class: 'num' });
   const row = h('div', { class: 'row', title: opts.title || '' }, h('span', { class: 'lbl' }, label), range, num);
-  const clean = (v) => { v = Math.max(min, Math.min(opts.hardMax ?? max, v)); return opts.int ? Math.round(v) : v; };
+  const clean = (v) => { v = Math.max(opts.hardMin ?? min, Math.min(opts.hardMax ?? max, v)); return opts.int ? Math.round(v) : v; };
   range.addEventListener('input', () => { const v = clean(fromPos(+range.value)); num.value = fmt(v, step); set(v); });
   num.addEventListener('change', () => { const v = clean(+num.value); if (!Number.isFinite(v)) return; range.value = toPos(v); num.value = fmt(v, step); set(v); });
   parent.append(row);

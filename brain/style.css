@@ -58,3 +58,11 @@ button:disabled { opacity: .45; cursor: default; }
 
 .progress { display: none; height: 6px; background: #24272c; border-radius: 3px; overflow: hidden; margin-top: 4px; }
 .progress .bar { height: 100%; width: 0; background: var(--acc); }
+
+/* orbit pivot marker (viewport overlay; never part of a capture) */
+#pivot { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; display: none; cursor: move; touch-action: none;
+  border: 2px solid #ffd24a; border-radius: 50%; box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
+#pivot::before, #pivot::after { content: ''; position: absolute; background: #ffd24a; box-shadow: 0 0 0 1px #000; }
+#pivot::before { left: 6px; top: -7px; width: 2px; height: 28px; }
+#pivot::after { top: 6px; left: -7px; height: 2px; width: 28px; }
+.readout { font: 11px ui-monospace, Consolas, monospace; color: var(--dim); margin: 2px 0 4px; }

@@ -14,6 +14,9 @@ export const DEFAULT_GLOBAL = {
   // point lights (off by default: with lightOn false the image is exactly the unlit one)
   lightOn: false, ambient: 0.12, headlight: 0.3, absScale: 1, scatter: 0.3, scatterWidth: 40, lmRes: 96, shadowHidden: false,
   lights: defaultLights(),
+  // orbit image sequence (pivot X/Y/Z in mm, world axes as for the lights)
+  orbPivot: 'target', orbPX: 0, orbPY: 0, orbPZ: 0, orbAxis: 'vertical', orbTotal: 360, orbFrames: 120, orbFps: 30,
+  orbLoop: true, orbEase: 'linear', orbReseed: false, orbLightsFollow: false,
 };
 export const LM_RESOLUTIONS = [64, 96, 128, 160];
 
@@ -90,8 +93,13 @@ export function mergeGlobal(src) {
   const g = { ...DEFAULT_GLOBAL };
   if (src) for (const k of Object.keys(DEFAULT_GLOBAL)) if (k in src && typeof src[k] === typeof g[k]) g[k] = src[k];
   if (!LM_RESOLUTIONS.includes(g.lmRes)) g.lmRes = DEFAULT_GLOBAL.lmRes;
-  const lim = { ambient: [0, 1], headlight: [0, 1], absScale: [0.01, 10], scatter: [0, 1], scatterWidth: [5, 80] };
+  const lim = { ambient: [0, 1], headlight: [0, 1], absScale: [0.01, 10], scatter: [0, 1], scatterWidth: [5, 80],
+    orbPX: [-1000, 1000], orbPY: [-1000, 1000], orbPZ: [-1000, 1000], orbTotal: [-36000, 36000], orbFrames: [1, 100000], orbFps: [1, 240] };
   for (const [k, [lo, hi]] of Object.entries(lim)) g[k] = Number.isFinite(g[k]) ? Math.min(hi, Math.max(lo, g[k])) : DEFAULT_GLOBAL[k];
+  g.orbFrames = Math.round(g.orbFrames);
+  if (!['target', 'centre', 'custom'].includes(g.orbPivot)) g.orbPivot = DEFAULT_GLOBAL.orbPivot;
+  if (!['vertical', 'up', 'right'].includes(g.orbAxis)) g.orbAxis = DEFAULT_GLOBAL.orbAxis;
+  if (!['linear', 'inout'].includes(g.orbEase)) g.orbEase = DEFAULT_GLOBAL.orbEase;
   g.lights = mergeLights(src && src.lights);   // always a fresh copy (never share DEFAULT_GLOBAL.lights)
   return g;
 }

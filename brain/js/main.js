@@ -1,6 +1,9 @@
 // App glue: dataset loading, state, progressive render loop, capture, UI.
 import { Renderer } from './renderer.js';
 import { OrbitCamera, attachOrbit, DEFAULT_CAMERA } from './camera.js';
+import {
+  ORBIT_AXES, ORBIT_PIVOTS, ORBIT_EASES, angleAt, degPerFrame, orbitCamera, rotatedLights, pivotWorld, ZipWriter, ZIP_LIMIT, readZip,
+} from './orbit.js';
 import { h, section, slider, select, color, checkbox, buttons } from './ui.js';
 import {
   DEFAULT_GLOBAL, regionDefaults, loadStored, storeSoon, clearStored, mergeGlobal, mergeCamera,
@@ -118,6 +121,8 @@ async function loadVolume(entry) {
 async function selectDataset(name) {
   const entry = app.datasets.find((d) => d.name === name);
   if (!entry) return;
+  if (app.capture || app.seq) { ui.ds && ui.ds.refresh(); return; }   // never swap the volume under a running job
+  stopPreview(); endScrub(false);
   showMsg(`Loading <b>${name}</b>…`);
   try {
     const vol = await loadVolume(entry);
@@ -168,11 +173,14 @@ function resizeIfNeeded() {
 function frame(now) {
   requestAnimationFrame(frame);
   if (!app.vol) return;
+  updatePivotMarker();
+  if (app.seq) { seqStep(now); return; }
   if (app.capture) { captureStep(now); return; }
   resizeIfNeeded();
-  // while the camera is being dragged/zoomed, draw fewer particles (brightness is
-  // density-normalised, so this only adds noise); full quality restarts when idle
-  const interacting = app.dragging || now < app.interactUntil;
+  if (app.preview) previewStep(now);
+  // while the camera is being dragged/zoomed (or an orbit preview plays), draw fewer particles
+  // (brightness is density-normalised, so this only adds noise); full quality restarts when idle
+  const interacting = app.dragging || now < app.interactUntil || !!app.preview;
   if (interacting) app.wasInteracting = true;
   else if (app.wasInteracting) { app.wasInteracting = false; app.dirty = true; }
   if (app.dirty) { app.pass = 0; app.dirty = false; }
@@ -180,11 +188,12 @@ function frame(now) {
   if (app.pass < N) {
     const T = app.targets;
     const sc = sceneFor(T.w / T.h);
+    sc.global = viewGlobal();
     if (interacting) sc.global = { ...sc.global, countMul: sc.global.countMul * sc.global.dragQuality };
-    updateLighting();
+    updateLighting(sc.global);
     app.drawn = app.renderer.renderPass(T, app.pass, sc);
     app.renderer.display(T, null, { exposure: app.global.exposure, background: app.global.background, transparent: false });
-    if (app.global.lightOn) app.renderer.lighting.drawGizmos(sc.view, sc.proj, app.global, T.w, T.h);
+    if (app.global.lightOn) app.renderer.lighting.drawGizmos(sc.view, sc.proj, sc.global, T.w, T.h);
     app.pass++;
     if (app.lastFrameT) {
       const dt = now - app.lastFrameT;
@@ -205,9 +214,9 @@ function frame(now) {
 
 // ---------------------------------------------------------------- lighting
 // rebuild the extinction volume / light map if anything they depend on changed (at most once per frame)
-function updateLighting() {
-  if (!app.global.lightOn || !app.vol) return;
-  const ms = app.renderer.lighting.update(app.global, app.vol.regions, app.rs);
+function updateLighting(g = app.global, rs = app.rs) {
+  if (!g.lightOn || !app.vol) return;
+  const ms = app.renderer.lighting.update(g, app.vol.regions, rs);
   if (ms && lightUI.info) {
     const st = app.renderer.lighting.stats;
     lightUI.info.textContent = `Light map ${st.dims.join('×')} · rebuilt in ${ms.toFixed(1)} ms (CPU submit)`;
@@ -275,7 +284,8 @@ function lockCaptureAspect() {
 const captureName = (w, hh) => `mri-particles-${app.dsName}-${w}x${hh}-s${app.global.seed}.png`;
 
 async function startCapture() {
-  if (app.capture || app.capPicking || !app.vol) return;
+  if (app.capture || app.seq || app.capPicking || !app.vol) return;
+  stopPreview();
   const g = app.global, R = app.renderer;
   const w = Math.min(g.capW, R.maxCapture), hh = Math.min(g.capH, R.maxCapture);
   // ask where to save now, while the click's user activation is still valid
@@ -286,8 +296,10 @@ async function startCapture() {
   saveLinks(capUI.links, null);
   let T, out;
   try { T = R.createTargets(w, hh); out = R.createOutputTarget(w, hh); } catch (e) { alert('Capture failed: ' + e.message); return; }
-  updateLighting();
-  app.capture = { T, out, k: 0, N: g.capPasses, ppf: 1, last: 0, cancel: false, scene: { ...sceneFor(w / hh), isCapture: true }, transparent: g.capTransparent, handle, name: captureName(w, hh) };
+  const scene = { ...sceneFor(w / hh), isCapture: true };
+  scene.global = viewGlobal();   // lights rotated with a scrubbed orbit view when they follow the camera
+  updateLighting(scene.global);
+  app.capture = { T, out, k: 0, N: g.capPasses, ppf: 1, last: 0, cancel: false, scene, transparent: g.capTransparent, handle, name: captureName(w, hh) };
   capUI.progress.style.display = 'block';
   capUI.go.disabled = true; capUI.cancel.disabled = false;
 }
@@ -333,6 +345,307 @@ async function finishCapture(ok) {
   }
 }
 
+// ---------------------------------------------------------------- orbit sequences
+// Start framing = the camera when the render / preview starts (or when the current scrub began).
+// Every frame is rendered from that start state; angle 0 is exactly the start camera, and the camera
+// is restored to it when the job ends or is cancelled.
+const orbUI = {};
+const seqPrefix = () => `${app.dsName}_orbit`;
+const seqName = (i, n) => `${seqPrefix()}_${String(i + 1).padStart(Math.max(4, String(n).length), '0')}.png`;
+const fmtT = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}`;
+};
+const camBase = (g) => ({ radius: app.cam.radius, fovDeg: g.fovDeg });
+
+// camera (OrbitCamera, possibly with a pose) and global (lights rotated if they follow) for an orbit angle
+function orbitFrame(g, start, deg) {
+  const o = orbitCamera(g, start, camBase(g), app.vol.spacing, deg);
+  const cam = new OrbitCamera(o.state);
+  cam.radius = app.cam.radius; cam.fovDeg = g.fovDeg; cam.pose = o.pose;
+  const fg = g.orbLightsFollow && deg ? { ...g, lights: rotatedLights(g, g.lights, start, camBase(g), app.vol.spacing, deg) } : g;
+  return { cam, g: fg };
+}
+
+// global for the viewport: lights rotated while a scrub / preview shows an orbit angle
+function viewGlobal() {
+  const v = app.orbView, g = app.global;
+  if (!v || !v.deg || !g.orbLightsFollow || !app.vol) return g;
+  return { ...g, lights: rotatedLights(g, g.lights, v.start, camBase(g), app.vol.spacing, v.deg) };
+}
+
+// put the viewport camera at an orbit angle relative to start
+function applyViewOrbit(start, deg) {
+  const o = orbitCamera(app.global, start, camBase(app.global), app.vol.spacing, deg);
+  app.cam.set(o.state);
+  app.cam.pose = o.pose;
+  app.orbView = { start, deg };
+  app.dirty = true;
+}
+
+// ---- scrub
+function scrubTo(deg) {
+  if (!app.vol || app.seq || app.capture) return;
+  stopPreview();
+  if (!app.scrub) { app.cam.bake(); app.scrub = app.cam.get(); }
+  orbUI.scrubDeg = deg;
+  applyViewOrbit(app.scrub, deg);
+  orbUI.scrub && orbUI.scrub.refresh();
+}
+// leave the scrub: restore = back to the start framing, else keep the camera where it is
+function endScrub(restore) {
+  if (!app.scrub) return;
+  if (restore) app.cam.set(app.scrub); else app.cam.bake();
+  app.scrub = null; app.orbView = null; orbUI.scrubDeg = 0;
+  orbUI.scrub && orbUI.scrub.refresh();
+  markDirty();
+}
+function reapplyScrub() { if (app.scrub) applyViewOrbit(app.scrub, orbUI.scrubDeg || 0); }
+
+// ---- preview (reduced quality, real-time at the chosen FPS, loops until stopped)
+function startPreview() {
+  if (app.preview) { stopPreview(); return; }
+  if (!app.vol || app.seq || app.capture) return;
+  if (!app.scrub) app.cam.bake();
+  app.preview = { start: app.scrub ? { ...app.scrub, target: [...app.scrub.target] } : app.cam.get(), t0: performance.now(), last: -1 };
+  orbUI.prev && (orbUI.prev.textContent = 'Stop preview');
+}
+function stopPreview() {
+  const P = app.preview;
+  if (!P) return;
+  app.preview = null;
+  if (app.scrub) reapplyScrub(); else { app.cam.set(P.start); app.orbView = null; }
+  app.dirty = true;
+  if (orbUI.prev) orbUI.prev.textContent = 'Preview';
+  if (orbUI.label) orbUI.label.textContent = 'Preview stopped (back at the start framing)';
+}
+function previewStep(now) {
+  const P = app.preview, g = app.global, N = Math.max(1, g.orbFrames);
+  const i = Math.floor((now - P.t0) * g.orbFps / 1000) % N;
+  if (i === P.last) return;
+  P.last = i;
+  const deg = angleAt(i, g);
+  applyViewOrbit(P.start, deg);
+  orbUI.label.textContent = `Preview: frame ${i + 1}/${N} · ${deg.toFixed(1)}° · ${g.orbFps} fps`;
+}
+
+// ---- pivot marker (HTML overlay over the canvas: never in captures; draggable in the view plane)
+function pivotStart() { return app.preview ? app.preview.start : app.scrub || app.cam.get(); }
+function updatePivotMarker() {
+  const el = orbUI.marker;
+  if (!el) return;
+  const show = app.vol && !app.seq && !app.capture && (app.preview || (orbUI.body && orbUI.body.offsetParent !== null));
+  const s = show && toScreen(pivotWorld(app.global, pivotStart(), app.vol.spacing));
+  if (!s) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.style.left = s[0] + 'px'; el.style.top = s[1] + 'px';
+}
+function attachPivotDrag() {
+  const el = orbUI.marker = h('div', { id: 'pivot', title: 'Orbit pivot: drag to move it in the view plane (switches the pivot to Custom)' });
+  canvas.parentElement.append(el);
+  let drag = null;
+  el.addEventListener('pointerdown', (e) => {
+    if (!app.vol || e.button !== 0) return;
+    e.stopPropagation(); e.preventDefault();
+    // the pivot is defined relative to the start framing: drag it there (a scrubbed view would move
+    // with the pivot and run away from the pointer)
+    stopPreview();
+    if (app.scrub) { endScrub(true); orbUI.label.textContent = 'Back at the start framing to move the pivot'; }
+    const g = app.global, sp = app.vol.spacing;
+    const p = pivotWorld(g, pivotStart(), sp);
+    if (g.orbPivot !== 'custom') { g.orbPivot = 'custom'; g.orbPX = p[0] * sp; g.orbPY = p[1] * sp; g.orbPZ = p[2] * sp; }
+    const v = app.cam.view();
+    drag = { depth: -(v[2] * p[0] + v[6] * p[1] + v[10] * p[2] + v[14]), lx: e.clientX, ly: e.clientY, id: e.pointerId };
+    el.setPointerCapture(e.pointerId);
+    refreshOrbitUI(); persist();
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const g = app.global, v = app.cam.view(), sp = app.vol.spacing;
+    const upp = 2 * drag.depth * Math.tan(g.fovDeg * Math.PI / 360) / canvas.clientHeight * sp;   // mm per CSS px
+    const dx = (e.clientX - drag.lx) * upp, dy = -(e.clientY - drag.ly) * upp;
+    drag.lx = e.clientX; drag.ly = e.clientY;
+    const lim = 1000, cl = (x) => Math.max(-lim, Math.min(lim, x));
+    g.orbPX = cl(g.orbPX + dx * v[0] + dy * v[1]);
+    g.orbPY = cl(g.orbPY + dx * v[4] + dy * v[5]);
+    g.orbPZ = cl(g.orbPZ + dx * v[8] + dy * v[9]);
+    refreshOrbitUI(); persist();
+  });
+  const end = (e) => { if (drag) { try { el.releasePointerCapture(drag.id); } catch (_) { /* not captured */ } drag = null; } };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  // manual camera interaction ends a preview (back to start) or a scrub (camera stays where it is)
+  const interrupt = (e) => { if (e.target !== canvas) return; if (app.preview) stopPreview(); if (app.scrub) endScrub(false); };
+  canvas.parentElement.addEventListener('pointerdown', interrupt, true);
+  canvas.parentElement.addEventListener('wheel', interrupt, { capture: true, passive: true });
+}
+
+// ---- sequence job
+async function startSequence() {
+  if (app.seq || app.capture || app.capPicking || !app.vol) return;
+  const g = app.global, R = app.renderer;
+  const w = Math.min(g.capW, R.maxCapture), hh = Math.min(g.capH, R.maxCapture), N = Math.max(1, Math.round(g.orbFrames));
+  const zipName = `${seqPrefix()}_${N}f_${w}x${hh}.zip`;
+  let dir = null, zipHandle = null;
+  // ask where to save now, while the click's user activation is still valid
+  app.capPicking = true; setSeqButtons();
+  try {
+    saveLinks(orbUI.links, null);
+    if (app.savePicker && typeof window.showDirectoryPicker === 'function') {
+      try {
+        dir = await window.showDirectoryPicker({ id: 'mri-orbit', mode: 'readwrite' });
+      } catch (e) {
+        if (e && e.name === 'AbortError') { orbUI.label.textContent = 'Orbit render cancelled'; return; }
+        console.warn('showDirectoryPicker failed, falling back to a ZIP:', e && e.message);
+        dir = null;
+      }
+    }
+    if (dir) {
+      let n = 0;
+      for await (const k of dir.keys()) if (k.startsWith(seqPrefix() + '_') && /\.png$/i.test(k)) n++;
+      if (n && !confirm(`The folder "${dir.name}" already contains ${n} file(s) named ${seqPrefix()}_….png.\nOverwrite frames with the same names?`)) {
+        orbUI.label.textContent = 'Orbit render cancelled (folder not changed)'; return;
+      }
+    } else {
+      if (w * hh * 4 * N > ZIP_LIMIT && !confirm(`Without folder saving the frames are collected in one ZIP in memory, which is limited to 3.5 GB.\n${N} frames at ${w}×${hh} may exceed that (the render then stops and saves the frames done so far). Continue?`)) {
+        orbUI.label.textContent = 'Orbit render cancelled'; return;
+      }
+      zipHandle = await pickSaveTarget(zipName, 'ZIP archive', 'application/zip', '.zip', app.savePicker);
+      if (zipHandle === CANCELLED) { orbUI.label.textContent = 'Orbit render cancelled'; return; }
+    }
+  } finally { app.capPicking = false; setSeqButtons(); }
+  stopPreview();
+  if (!app.scrub) app.cam.bake();
+  const start = app.scrub ? { ...app.scrub, target: [...app.scrub.target] } : app.cam.get();
+  let T, out;
+  try { T = R.createTargets(w, hh); out = R.createOutputTarget(w, hh); } catch (e) { orbUI.label.textContent = 'Orbit render failed: ' + e.message; return; }
+  // settings are snapshotted: edits during the job do not affect it
+  const gs = structuredClone(g), rs = structuredClone(app.rs);
+  app.seq = {
+    T, out, w, h: hh, N, P: gs.capPasses, i: 0, k: 0, ppf: 1, last: 0, cancel: false, busy: false, scene: null,
+    start, g: gs, rs, dir, zip: dir ? null : new ZipWriter(), zipHandle, zipName, written: [], bytes: 0,
+    t0: performance.now(), tFrame: 0, frameMs: [], angles: [],
+  };
+  orbUI.progress.style.display = 'block';
+  setSeqButtons();
+}
+
+function setSeqButtons() {
+  const busy = !!(app.seq || app.capPicking);
+  if (orbUI.go) { orbUI.go.disabled = busy || !!app.capture; orbUI.cancel.disabled = !app.seq; orbUI.prev.disabled = busy; }
+  if (capUI.go) capUI.go.disabled = busy || !!app.capture;
+}
+
+function seqScene(J, i) {
+  const deg = angleAt(i, J.g);
+  const f = orbitFrame(J.g, J.start, deg);
+  const g = J.g.orbReseed ? { ...f.g, seed: (J.g.seed + i * J.P) >>> 0 } : f.g;   // pass k of frame i uses seed + i*P + k
+  return {
+    view: f.cam.view(), proj: f.cam.proj(J.w / J.h), fovDeg: g.fovDeg, radius: app.cam.radius, global: g, isCapture: true, deg,
+    regions: app.vol.regions.map((r) => ({ rid: r.id, start: r.start, count: r.count, s: J.rs[r.name] })),
+  };
+}
+
+function seqStep(now) {
+  const J = app.seq, R = app.renderer;
+  if (J.busy) return;
+  if (J.cancel) { finishSequence('cancelled'); return; }
+  if (!J.scene) {
+    J.scene = seqScene(J, J.i); J.k = 0; J.tFrame = performance.now(); J.angles.push(J.scene.deg);
+    updateLighting(J.scene.global, J.rs);
+  }
+  if (J.last) { const dt = now - J.last; if (dt < 30) J.ppf = Math.min(8, J.ppf + 1); else if (dt > 70) J.ppf = Math.max(1, J.ppf - 1); }
+  J.last = now;
+  for (let n = 0; n < J.ppf && J.k < J.P; n++) R.renderPass(J.T, J.k++, J.scene);
+  const done = J.i + J.k / J.P, el = performance.now() - J.t0;
+  orbUI.bar.style.width = (100 * done / J.N).toFixed(1) + '%';
+  orbUI.label.textContent = `Frame ${J.i + 1}/${J.N} · pass ${J.k}/${J.P} · ${J.scene.deg.toFixed(1)}° · elapsed ${fmtT(el)}` +
+    (done > 0.05 ? ` · ~${fmtT(el / done * (J.N - done))} left` : '');
+  statusEl.textContent = `Orbit ${J.T.w}×${J.T.h}: ` + orbUI.label.textContent;
+  if (J.k >= J.P) { J.busy = true; seqWriteFrame(J); }
+}
+
+async function seqWriteFrame(J) {
+  const R = app.renderer;
+  try {
+    R.display(J.T, J.out, { exposure: J.g.exposure, background: J.g.background, transparent: J.g.capTransparent });
+    const px = R.readPixels(J.out);
+    const blob = await encodePNG(px, J.w, J.h, true);
+    const name = seqName(J.i, J.N);
+    if (J.dir) {
+      const fh = await J.dir.getFileHandle(name, { create: true });
+      const wr = await fh.createWritable();
+      await wr.write(blob);
+      await wr.close();
+    } else {
+      J.zip.add(name, new Uint8Array(await blob.arrayBuffer()));
+    }
+    J.written.push(name); J.bytes += blob.size;
+    J.frameMs.push(performance.now() - J.tFrame);
+    J.i++; J.scene = null; J.last = 0;
+    J.busy = false;
+    if (J.i >= J.N) finishSequence('done');
+  } catch (e) {
+    console.warn(e);
+    J.busy = false;
+    finishSequence('failed', e);
+  }
+}
+
+async function finishSequence(state, err) {
+  const J = app.seq, R = app.renderer;
+  if (!J || J.finishing) return;
+  J.finishing = true; J.busy = true;
+  R.deleteTargets(J.T); R.deleteTargets(J.out);
+  app.seq = null;
+  app.seqSaving = !J.dir && J.written.length > 0;
+  setSeqButtons();
+  // back to the start framing
+  app.cam.set(J.start); app.scrub = null; app.orbView = null; orbUI.scrubDeg = 0; orbUI.scrub.refresh();
+  markDirty();
+  const n = J.written.length, mb = (J.bytes / 1048576).toFixed(1);
+  const head = state === 'cancelled' ? `Cancelled after ${n}/${J.N} frames. ` : state === 'failed' ? `Stopped at frame ${J.i + 1}/${J.N}: ${err && err.message}. ` : '';
+  let msg, res = null, zipBlob = null, how = J.dir ? 'folder' : 'zip';
+  try {
+    if (J.dir) {
+      msg = n ? `Saved ${n} frame${n > 1 ? 's' : ''} to ${J.dir.name} (${mb} MB)` : 'No frames were saved';
+    } else if (n) {
+      orbUI.label.textContent = head + 'Writing ZIP…';
+      zipBlob = J.zip.finish();
+      res = await saveBlob(zipBlob, J.zipName, 'zip', J.zipHandle);
+      how = res.how === 'file' ? 'zip-file' : 'zip-download';
+      const zmb = (zipBlob.size / 1048576).toFixed(1);
+      msg = res.how === 'file' ? `Saved ${n} frames in ${res.name} (${zmb} MB)` : `Download started: ${J.zipName} (${n} frames, ${zmb} MB)`;
+      saveLinks(orbUI.links, res);
+    } else {
+      msg = 'No frames were rendered';
+    }
+  } catch (e) {
+    msg = 'Saving failed: ' + e.message;
+  } finally {
+    app.seqSaving = false;
+    setSeqButtons();
+  }
+  orbUI.label.textContent = head + msg;
+  orbUI.bar.style.width = '0%'; orbUI.progress.style.display = 'none';
+  const totalMs = performance.now() - J.t0;
+  window.__lastSequence = {
+    state, frames: n, requested: J.N, how, names: J.written, totalMs, msPerFrame: n ? J.frameMs.reduce((a, b) => a + b, 0) / n : 0,
+    frameMs: J.frameMs, angles: J.angles.slice(0, n), w: J.w, h: J.h, passes: J.P, bytes: J.bytes, folder: J.dir ? J.dir.name : null,
+    zipName: J.dir ? null : J.zipName, zipBlob, status: orbUI.label.textContent,
+  };
+}
+
+// geometry of the planned sequence (tests): per frame angle, view, proj, eye
+function orbitPlan(aspect, start = app.scrub || app.cam.get()) {
+  const g = app.global, out = [];
+  for (let i = 0; i < g.orbFrames; i++) {
+    const deg = angleAt(i, g), f = orbitFrame(g, start, deg);
+    out.push({ i, deg, view: f.cam.view(), proj: f.cam.proj(aspect), eye: f.cam.eye(), state: f.cam.get(), pose: f.cam.pose, lights: f.g.lights });
+  }
+  return { start, pivot: pivotWorld(g, start, app.vol.spacing), frames: out };
+}
+app.orbit = { angleAt, degPerFrame, orbitPlan, orbitFrame, scrubTo, endScrub, startPreview, stopPreview, startSequence, readZip, seqName };
 // ---------------------------------------------------------------- OBJ export
 // surfaces of every visible region (built if missing), one object per region, millimetres
 async function exportOBJ() {
@@ -643,7 +956,63 @@ async function initUI() {
   capUI.label = h('div', { class: 'hint' }, `Max ${app.renderer.maxCapture}px`);
   capUI.links = h('div', { class: 'hint links' });
   kSec.append(capUI.progress, capUI.label, capUI.links);
-  const objBtns = buttons(kSec, [['Export OBJ (visible regions)', () => exportOBJ(),
+
+  // orbit image sequence (uses Width / Height / Passes / Transparent above for every frame)
+  const oS = section(kSec, 'Orbit sequence', false);
+  orbUI.body = oS;
+  const oset = (k, after) => (v) => { app.global[k] = v; after && after(v); refreshOrbitUI(); persist(); reapplyScrub(); };
+  ui.orbPivot = select(oS, 'Pivot', ORBIT_PIVOTS, () => app.global.orbPivot, oset('orbPivot'));
+  for (const [k, lbl] of [['orbPX', 'Pivot X mm'], ['orbPY', 'Pivot Y mm'], ['orbPZ', 'Pivot Z mm']]) {
+    ui[k] = slider(oS, lbl, { min: -400, max: 400, step: 1, hardMin: -1000, hardMax: 1000,
+      title: 'Custom pivot, world axes in mm as for the lights: X right (patient left), Y up, Z toward the face, origin at the volume centre. Editing switches the pivot to Custom; the yellow marker can also be dragged.' },
+    () => app.global[k], oset(k, () => { app.global.orbPivot = 'custom'; }));
+  }
+  ui.orbAxis = select(oS, 'Axis', ORBIT_AXES, () => app.global.orbAxis, oset('orbAxis'));
+  ui.orbAxis.el.title = 'Vertical: world up through the pivot (turntable). Camera up / right: the start view\'s up / right direction through the pivot (tumbles over the top; the camera rolls with it).';
+  ui.orbTotal = slider(oS, 'Total angle °', { min: -720, max: 720, step: 1, hardMin: -36000, hardMax: 36000 }, () => app.global.orbTotal, oset('orbTotal'));
+  ui.orbFrames = slider(oS, 'Frames', { min: 1, max: 3600, log: true, int: true, hardMax: 100000 }, () => app.global.orbFrames, oset('orbFrames'));
+  const dpfIn = h('input', { type: 'number', class: 'num', step: 'any', title: 'Degrees per frame: sets Frames from the total angle' });
+  dpfIn.addEventListener('change', () => {
+    const d = Math.abs(+dpfIn.value), T = Math.abs(app.global.orbTotal);
+    if (!(d > 0) || !Number.isFinite(d)) { refreshOrbitUI(); return; }
+    app.global.orbFrames = Math.max(1, Math.min(100000, Math.round(T / d) + (app.global.orbLoop ? 0 : 1)));
+    refreshOrbitUI(); persist(); reapplyScrub();
+  });
+  oS.append(h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'Degrees / frame'), dpfIn));
+  ui.orbFps = slider(oS, 'FPS', { min: 1, max: 120, int: true, hardMax: 240, title: 'Playback rate for Preview and the readouts (the files themselves have no rate)' }, () => app.global.orbFps, oset('orbFps'));
+  orbUI.readout = h('div', { class: 'readout' });
+  oS.append(orbUI.readout);
+  ui.orbLoop = checkbox(oS, 'Seamless loop', () => app.global.orbLoop, oset('orbLoop'));
+  ui.orbLoop.el.title = 'On: frame i at total·i/N, so the last frame does not repeat the first (loops when the total is a multiple of 360°). Off: total·i/(N−1), the last frame lands on the total angle.';
+  ui.orbEase = select(oS, 'Easing', ORBIT_EASES, () => app.global.orbEase, oset('orbEase'));
+  ui.orbReseed = checkbox(oS, 'Reseed each frame', () => app.global.orbReseed, oset('orbReseed'));
+  ui.orbReseed.el.title = 'Off: every frame uses the same seeds, so particles stay fixed in the volume and only the camera moves. On: new particles every frame (shimmer).';
+  ui.orbLightsFollow = checkbox(oS, 'Lights follow camera', () => app.global.orbLightsFollow, oset('orbLightsFollow'));
+  ui.orbLightsFollow.el.title = 'Off: lights stay fixed in the volume. On: light positions rotate with the camera about the same pivot and axis (the stored positions do not change).';
+  // scrub
+  const scR = h('input', { type: 'range', step: 0.1 }), scN = h('input', { type: 'number', class: 'num', step: 'any' });
+  const scRange = () => [Math.min(0, app.global.orbTotal), Math.max(0, app.global.orbTotal)];
+  const scSet = (v) => { const [lo, hi] = scRange(); scrubTo(Math.max(lo, Math.min(hi, v))); };
+  scR.addEventListener('input', () => scSet(+scR.value));
+  scN.addEventListener('change', () => { if (Number.isFinite(+scN.value)) scSet(+scN.value); });
+  oS.append(h('div', { class: 'row', title: 'Moves the view along the orbit path (relative to the framing when scrubbing began)' }, h('span', { class: 'lbl' }, 'Angle'), scR, scN));
+  orbUI.scrubDeg = 0;
+  orbUI.scrub = { refresh() { const [lo, hi] = scRange(); scR.min = lo; scR.max = hi; scR.value = orbUI.scrubDeg || 0; scN.value = (orbUI.scrubDeg || 0).toFixed(1); } };
+  orbUI.scrub.refresh();
+  const pB = buttons(oS, [['Preview', startPreview, 'Play the orbit in the view at the chosen FPS with reduced quality'],
+    ['Return to start', () => { stopPreview(); endScrub(true); }, 'Back to the framing from before scrubbing']]);
+  orbUI.prev = pB.children[0];
+  const sB = buttons(oS, [['Render sequence', startSequence, 'Choose a folder and write one PNG per frame (or one ZIP where folder saving is unavailable)'],
+    ['Cancel', () => { if (app.seq) app.seq.cancel = true; }]]);
+  orbUI.go = sB.children[0]; orbUI.cancel = sB.children[1]; orbUI.cancel.disabled = true;
+  orbUI.bar = h('div', { class: 'bar' });
+  orbUI.progress = h('div', { class: 'progress' }, orbUI.bar);
+  orbUI.label = h('div', { class: 'hint' }, 'Uses Width, Height, Passes and Transparent bg above for every frame.');
+  orbUI.links = h('div', { class: 'hint links' });
+  oS.append(orbUI.progress, orbUI.label, orbUI.links);
+  ui.orbReadout = { refresh: () => refreshOrbitUI() };
+  orbUI.dpfIn = dpfIn;
+  refreshOrbitUI();  const objBtns = buttons(kSec, [['Export OBJ (visible regions)', () => exportOBJ(),
     'Surface mesh of every visible region (whatever its Display mode) as one .obj in millimetres']]);
   objUI.btn = objBtns.children[0];
   objUI.label = h('div', { class: 'hint' });
@@ -685,7 +1054,17 @@ async function initUI() {
   prSec.append(h('div', { class: 'hint' }, 'Settings auto-save in this browser. Region settings are keyed by region name.'));
 }
 
+function refreshOrbitUI() {
+  if (!orbUI.readout) return;
+  const g = app.global, dpf = degPerFrame(g);
+  for (const k of ['orbPivot', 'orbPX', 'orbPY', 'orbPZ', 'orbAxis', 'orbTotal', 'orbFrames', 'orbFps', 'orbLoop', 'orbEase', 'orbReseed', 'orbLightsFollow']) ui[k] && ui[k].refresh();
+  if (document.activeElement !== orbUI.dpfIn) orbUI.dpfIn.value = +dpf.toFixed(4);
+  orbUI.readout.textContent = `${+dpf.toFixed(3)}°/frame · ${(g.orbFrames / g.orbFps).toFixed(2)} s at ${g.orbFps} fps · ${+(dpf * g.orbFps).toFixed(2)}°/s`;
+  orbUI.scrub.refresh();
+}
+
 function applyPreset(p, resetRegions = false) {
+  stopPreview(); endScrub(false);
   app.global = mergeGlobal(p.global);
   app.cam.set(mergeCamera(p.camera));
   if (app.vol) {
@@ -716,6 +1095,7 @@ async function boot() {
   app.datasets = await loadIndex();
   await initUI();
   attachLightDrag();
+  attachPivotDrag();
   attachOrbit(canvas, app.cam, markDirty, resetCamera);
   app.interactUntil = 0;
   canvas.addEventListener('pointerdown', () => { app.dragging = true; });

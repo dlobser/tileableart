@@ -39,36 +39,53 @@ export const DEFAULT_CAMERA = { yaw: 0.55, pitch: 0.18, distScale: 1.0, target: 
 
 // Orbit camera. distance is stored relative to the "fit" distance of the
 // volume's bounding sphere (distScale = 1 frames the whole sphere).
+// pose: optional { eye, target, up } that overrides yaw/pitch for the view (orbit sequences about the
+// camera's own up/right axes need roll and pass over the poles, which yaw/pitch cannot represent).
+// It is never stored; set() clears it, and any manual orbit/pan/zoom first bakes it into yaw/pitch
+// (dropping roll).
 export class OrbitCamera {
   constructor(state) { this.set(state || DEFAULT_CAMERA); this.radius = 100; this.fovDeg = 35; }
   set(s) {
     this.yaw = s.yaw; this.pitch = s.pitch; this.distScale = s.distScale; this.target = [...s.target];
+    this.pose = null;
+  }
+  bake() {
+    const P = this.pose;
+    if (!P) return;
+    const d = sub(P.eye, P.target), len = Math.hypot(d[0], d[1], d[2]) || 1;
+    this.yaw = Math.atan2(d[0], d[2]);
+    this.pitch = Math.max(-1.55, Math.min(1.55, Math.asin(Math.max(-1, Math.min(1, d[1] / len)))));
+    this.target = [...P.target];
+    this.pose = null;
   }
   get() { return { yaw: this.yaw, pitch: this.pitch, distScale: this.distScale, target: [...this.target] }; }
   fitDistance() { return this.radius / Math.sin((this.fovDeg * Math.PI / 180) / 2) * 1.05; }
   distance() { return this.fitDistance() * this.distScale; }
   eye() {
+    if (this.pose) return [...this.pose.eye];
     const d = this.distance(), cp = Math.cos(this.pitch);
     return [this.target[0] + d * cp * Math.sin(this.yaw), this.target[1] + d * Math.sin(this.pitch),
       this.target[2] + d * cp * Math.cos(this.yaw)];
   }
-  view() { return lookAt(this.eye(), this.target, [0, 1, 0]); }
+  view() { return this.pose ? lookAt(this.pose.eye, this.pose.target, this.pose.up) : lookAt(this.eye(), this.target, [0, 1, 0]); }
   proj(aspect) {
     const d = this.distance();
     const near = Math.max(0.1, d - this.radius * 4), far = d + this.radius * 4;
     return perspective(this.fovDeg * Math.PI / 180, aspect, Math.max(near, d * 0.01), far);
   }
   rotate(dx, dy) {
+    this.bake();
     this.yaw -= dx * 0.006;
     this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.006));
   }
   pan(dx, dy, viewportH) {
+    this.bake();
     const v = this.view();
     const right = [v[0], v[4], v[8]], up = [v[1], v[5], v[9]];
     const unitsPerPx = 2 * this.distance() * Math.tan(this.fovDeg * Math.PI / 360) / viewportH;
     for (let i = 0; i < 3; i++) this.target[i] += (-dx * right[i] + dy * up[i]) * unitsPerPx;
   }
-  zoom(delta) { this.distScale = Math.max(0.05, Math.min(20, this.distScale * Math.exp(delta * 0.0012))); }
+  zoom(delta) { this.bake(); this.distScale = Math.max(0.05, Math.min(20, this.distScale * Math.exp(delta * 0.0012))); }
 }
 
 export function attachOrbit(el, cam, onChange, onReset) {
