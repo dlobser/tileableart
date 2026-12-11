@@ -7,6 +7,8 @@ import {
   mergeRegion, downloadJSON, pickJSONFile, REGION_KEYS,
 } from './presets.js';
 import { encodePNG } from './png.js';
+import { SurfaceManager } from './surfaces.js';
+import { pickSaveTarget, saveBlob, saveLinks, CANCELLED } from './save.js';
 
 const canvas = document.getElementById('view');
 const panel = document.getElementById('panel');
@@ -30,6 +32,7 @@ const app = {
   lastFrameT: 0,
   drawn: 0,
   capture: null,
+  savePicker: true,       // use showSaveFilePicker when available (tests set false: no native dialogs)
   storedDatasets: stored.datasets || {},
 };
 window.app = app; // handy for debugging from the console
@@ -41,7 +44,10 @@ function persist() {
   if (app.dsName) app.storedDatasets[app.dsName] = { regions: app.rs };
   storeSoon({ global: app.global, camera: app.cam.get(), lastDataset: app.dsName, datasets: app.storedDatasets });
 }
-function markDirty() { app.dirty = true; persist(); }
+function markDirty() {
+  app.dirty = true; persist();
+  if (app.surf && app.vol) app.surf.update(app.vol.regions, app.rs);
+}
 
 // ---------------------------------------------------------------- data
 async function fetchBin(url, expect) {
@@ -105,7 +111,7 @@ async function loadVolume(entry) {
     const o = fill[l]++ * 4;
     voxels[o] = i; voxels[o + 1] = j; voxels[o + 2] = k; voxels[o + 3] = l;
   }
-  return { name: meta.name, dims: meta.dims, dirDims: dd, spacing: meta.spacing_mm, intensity, normal, tangent, voxels, voxCount, regions };
+  return { name: meta.name, dims: meta.dims, dirDims: dd, spacing: meta.spacing_mm || 1, intensity, labels, normal, tangent, voxels, voxCount, regions };
 }
 
 async function selectDataset(name) {
@@ -115,6 +121,8 @@ async function selectDataset(name) {
   try {
     const vol = await loadVolume(entry);
     app.renderer.setVolume(vol);
+    app.renderer.clearMeshes();
+    app.surf.setVolume(vol, vol.labels);
     app.vol = vol;
     app.dsName = name;
     const [X, Y, Z] = vol.dims;
@@ -183,7 +191,12 @@ function frame(now) {
   } else {
     app.lastFrameT = 0;
   }
+  const busy = app.surf.busyNames();
+  refreshMeshInfo();
+  const tris = app.renderer.lastSurfTris || 0;
   statusEl.textContent = `pass ${app.pass}/${N} · ${fmtN(app.drawn)} particles/pass · ${app.pass < N ? app.fps.toFixed(0) : '–'} fps` +
+    (tris ? ` · ${fmtN(tris)} surface tris` : '') +
+    (busy.length ? ` · meshing ${busy.join(', ')}…` : '') +
     (app.renderer.floatBlend ? '' : ' · 16F accum');
 }
 
@@ -194,13 +207,21 @@ function lockCaptureAspect() {
   ui.capH && ui.capH.refresh();
 }
 
-function startCapture() {
-  if (app.capture || !app.vol) return;
+const captureName = (w, hh) => `mri-particles-${app.dsName}-${w}x${hh}-s${app.global.seed}.png`;
+
+async function startCapture() {
+  if (app.capture || app.capPicking || !app.vol) return;
   const g = app.global, R = app.renderer;
   const w = Math.min(g.capW, R.maxCapture), hh = Math.min(g.capH, R.maxCapture);
+  // ask where to save now, while the click's user activation is still valid
+  app.capPicking = true; capUI.go.disabled = true;
+  let handle;
+  try { handle = await pickSaveTarget(captureName(w, hh), 'PNG image', 'image/png', '.png', app.savePicker); } finally { app.capPicking = false; capUI.go.disabled = false; }
+  if (handle === CANCELLED) { capUI.label.textContent = 'Capture cancelled'; return; }
+  saveLinks(capUI.links, null);
   let T, out;
   try { T = R.createTargets(w, hh); out = R.createOutputTarget(w, hh); } catch (e) { alert('Capture failed: ' + e.message); return; }
-  app.capture = { T, out, k: 0, N: g.capPasses, ppf: 1, last: 0, cancel: false, scene: { ...sceneFor(w / hh), isCapture: true }, transparent: g.capTransparent };
+  app.capture = { T, out, k: 0, N: g.capPasses, ppf: 1, last: 0, cancel: false, scene: { ...sceneFor(w / hh), isCapture: true }, transparent: g.capTransparent, handle, name: captureName(w, hh) };
   capUI.progress.style.display = 'block';
   capUI.go.disabled = true; capUI.cancel.disabled = false;
 }
@@ -226,12 +247,13 @@ async function finishCapture(ok) {
       const px = R.readPixels(C.out);
       capUI.label.textContent = 'Encoding PNG…';
       const blob = await encodePNG(px, C.out.w, C.out.h, true);
-      const name = `mri-particles-${app.dsName}-${C.out.w}x${C.out.h}-s${app.global.seed}.png`;
-      window.__lastCapture = { blob, name, w: C.out.w, h: C.out.h, size: blob.size };
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob); a.download = name; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-      capUI.label.textContent = `Saved ${name} (${(blob.size / 1048576).toFixed(1)} MB)`;
+      const name = C.name;
+      capUI.label.textContent = 'Saving…';
+      const res = await saveBlob(blob, name, 'png', C.handle);
+      window.__lastCapture = { blob, name, w: C.out.w, h: C.out.h, size: blob.size, how: res.how };
+      const mb = (blob.size / 1048576).toFixed(1);
+      capUI.label.textContent = res.how === 'file' ? `Saved ${res.name} (${mb} MB)` : `Download started: ${name} (${mb} MB)`;
+      saveLinks(capUI.links, res, true);
     } else {
       capUI.label.textContent = 'Capture cancelled';
     }
@@ -245,11 +267,65 @@ async function finishCapture(ok) {
   }
 }
 
+// ---------------------------------------------------------------- OBJ export
+// surfaces of every visible region (built if missing), one object per region, millimetres
+async function exportOBJ() {
+  if (!app.vol || app.exporting) return null;
+  const regs = app.vol.regions.filter((r) => r.count && app.rs[r.name].visible);
+  if (!regs.length) { objUI.label.textContent = 'No visible regions to export'; return null; }
+  app.exporting = true; objUI.btn.disabled = true;
+  const t0 = performance.now();
+  const name = `${app.dsName}_surfaces.obj`;
+  try {
+    // ask where to save first, while the click's user activation is still valid
+    const handle = await pickSaveTarget(name, 'Wavefront OBJ', 'model/obj', '.obj', app.savePicker);
+    if (handle === CANCELLED) { objUI.label.textContent = 'OBJ export cancelled'; return null; }
+    saveLinks(objUI.links, null);
+    const objs = [];
+    for (let i = 0; i < regs.length; i++) {
+      const r = regs[i], s = app.rs[r.name];
+      objUI.label.textContent = `Meshing ${r.name} (${i + 1}/${regs.length})…`;
+      const mesh = await app.surf.ensure(r, s);
+      if (mesh.nq) objs.push({ name: r.name.trim().replace(/\s+/g, '_'), mesh, r, s });
+    }
+    if (!objs.length) { objUI.label.textContent = 'Visible regions have empty surfaces'; return null; }
+    objUI.label.textContent = 'Writing OBJ…';
+    const sp = app.vol.spacing;
+    const header = '# MRI region isosurfaces (naive Surface Nets), exported by the MRI particle viewer\n' +
+      `# dataset: ${app.dsName}; units: millimetres (voxel spacing ${sp} mm); origin at the volume centre\n` +
+      '# axes: +Y up (superior), the face looks toward +Z; faces wind counter-clockwise seen from outside\n' +
+      `# regions (${objs.length}): ${objs.map((o) => o.name).join(', ')}\n` +
+      objs.map((o) => `#   ${o.name}: label ${o.r.id}, intensity >= ${o.s.winLo}, smoothing ${(+o.s.smooth).toFixed(2)} vox, ` +
+        `resolution ${o.s.meshRes}%, offset ${(+o.s.offset).toFixed(2)} vox, ${o.mesh.nv} v, ${o.mesh.nq} quads\n`).join('');
+    for (const o of objs) o.offset = +o.s.offset || 0;
+    const { chunks, ms } = await app.surf.buildOBJ(objs, sp, header);
+    const blob = new Blob(chunks, { type: 'text/plain' });
+    const faces = objs.reduce((a, o) => a + o.mesh.nq, 0);
+    objUI.label.textContent = 'Saving…';
+    const res = await saveBlob(blob, name, 'obj', handle);
+    window.__lastObj = { blob, name, size: blob.size, faces, writeMs: ms, totalMs: performance.now() - t0, how: res.how,
+      objects: objs.map((o) => ({ name: o.name, v: o.mesh.nv, f: o.mesh.nq })) };
+    const info = `${(blob.size / 1048576).toFixed(1)} MB, ${fmtN(faces)} quads`;
+    objUI.label.textContent = res.how === 'file' ? `Saved ${res.name} (${info})` : `Download started: ${name} (${info})`;
+    saveLinks(objUI.links, res);
+    return window.__lastObj;
+  } catch (e) {
+    console.warn(e);
+    objUI.label.textContent = 'OBJ export failed: ' + e.message;
+    return null;
+  } finally {
+    app.exporting = false; objUI.btn.disabled = false;
+  }
+}
+app.exportOBJ = exportOBJ;
+
 // ---------------------------------------------------------------- UI
 const ui = {};        // global controls
 const rctl = [];      // region property controls
 const capUI = {};
-let regionListEl, regionTitleEl;
+const objUI = {};
+const groups = {};    // region property groups shown per Display mode
+let regionListEl, regionTitleEl, meshInfoEl;
 
 function refreshAll() {
   for (const c of Object.values(ui)) c.refresh && c.refresh();
@@ -261,8 +337,28 @@ function sel() { return [...app.selected].filter((n) => app.rs[n]); }
 function refreshRegionPanel() {
   const names = sel();
   regionTitleEl.textContent = names.length ? (names.length === 1 ? names[0] : `${names.length} regions selected`) : 'No region selected';
+  // show every group that applies to at least one selected region
+  const modes = new Set(names.map((n) => app.rs[n].display || 'particles'));
+  groups.particles.style.display = modes.has('particles') || modes.has('both') ? '' : 'none';
+  groups.surface.style.display = modes.has('surface') || modes.has('both') ? '' : 'none';
   for (const c of rctl) c.refresh();
+  refreshMeshInfo();
   renderRegionRows();
+}
+
+function refreshMeshInfo() {
+  if (!meshInfoEl || !app.vol) return;
+  const names = sel().filter((n) => (app.rs[n].display || 'particles') !== 'particles');
+  let nv = 0, nq = 0, built = 0, ms = 0;
+  for (const n of names) {
+    const r = app.vol.regions.find((x) => x.name === n), m = r && app.surf.meshFor(r.id);
+    if (m) { nv += m.nv; nq += m.nq; ms += m.ms; built++; }
+  }
+  const busy = names.some((n) => app.surf.busyNames().includes(n));
+  const txt = !names.length ? '' : built
+    ? `Mesh: ${fmtN(nv)} vertices · ${fmtN(nq)} quads${names.length > 1 ? ` (${built}/${names.length} regions)` : ''} · ${ms.toFixed(0)} ms${busy ? ' · meshing…' : ''}`
+    : (busy ? 'Mesh: meshing…' : 'Mesh: not built');
+  if (meshInfoEl.textContent !== txt) meshInfoEl.textContent = txt;
 }
 
 function renderRegionRows() {
@@ -272,7 +368,7 @@ function renderRegionRows() {
     row.classList.toggle('sel', app.selected.has(name));
     row.classList.toggle('hidden', !s.visible);
     row.querySelector('.eye').textContent = s.visible ? '◉' : '○';
-    row.querySelector('.sw').style.background = s.color;
+    row.querySelector('.sw').style.background = s.display === 'surface' ? s.surfColor : s.color;
   }
 }
 
@@ -308,12 +404,19 @@ function rget(k) { const n = sel(); return n.length ? app.rs[n[0]][k] : undefine
 function rset(k) {
   return (v) => {
     for (const n of sel()) app.rs[n][k] = v;
-    markDirty(); renderRegionRows();
-    for (const c of rctl) if (c.mixed) c.el.classList.toggle('mixed', c.mixed());
+    markDirty(); renderRegionRows(); refreshMeshInfo();
+    for (const c of rctl) {
+      if (c.mixed) c.el.classList.toggle('mixed', c.mixed());
+      if (c.key === k && c.twin) c.refresh();   // keep twin controls (Window low / Iso threshold) in step
+    }
   };
 }
 function rmixed(k) { return () => { const n = sel(); return n.some((x) => app.rs[x][k] !== app.rs[n[0]][k]); }; }
-function rslider(parent, label, k, opts) { const c = slider(parent, label, opts, () => rget(k), rset(k)); c.mixed = rmixed(k); c.refresh(); rctl.push(c); }
+function rslider(parent, label, k, opts) {
+  const c = slider(parent, label, opts, () => rget(k), rset(k)); c.mixed = rmixed(k); c.key = k; c.refresh();
+  for (const o of rctl) if (o.key === k) { o.twin = true; c.twin = true; }
+  rctl.push(c);
+}
 
 function gslider(parent, label, k, opts, after) {
   ui[k] = slider(parent, label, opts, () => app.global[k], (v) => { app.global[k] = v; after && after(v); markDirty(); });
@@ -339,24 +442,33 @@ async function initUI() {
   const pSec = section(panel, 'Region properties');
   regionTitleEl = h('div', { class: 'regtitle' });
   pSec.append(regionTitleEl);
-  const cb = (parent, label, k) => { const c = checkbox(parent, label, () => rget(k), rset(k)); rctl.push(c); };
-  const cc = (parent, label, k) => { const c = color(parent, label, () => rget(k) || '#000000', rset(k)); rctl.push(c); };
+  const cb = (parent, label, k) => { const c = checkbox(parent, label, () => rget(k), rset(k)); c.key = k; rctl.push(c); };
+  const cc = (parent, label, k) => { const c = color(parent, label, () => rget(k) || '#000000', rset(k)); c.key = k; rctl.push(c); };
   cb(pSec, 'Visible', 'visible');
-  rslider(pSec, 'Particles', 'count', { min: 1000, max: 4e6, log: true, int: true, hardMax: 16e6 });
-  rslider(pSec, 'Opacity', 'opacity', { min: 0.0005, max: 1, log: true, step: 0.0001, hardMax: 1,
+  const setDisplay = rset('display');
+  const dc = select(pSec, 'Display', [['particles', 'Particles'], ['surface', 'Surface'], ['both', 'Both']], () => rget('display') || 'particles',
+    (v) => { setDisplay(v); refreshRegionPanel(); });
+  dc.mixed = rmixed('display'); dc.refresh = ((f) => () => { f(); dc.el.classList.toggle('mixed', dc.mixed()); })(dc.refresh);
+  rctl.push(dc);
+
+  // ---- particle controls (Display = Particles / Both)
+  const ptS = section(pSec, 'Particles', true);
+  groups.particles = ptS.parentElement;
+  rslider(ptS, 'Particles', 'count', { min: 1000, max: 4e6, log: true, int: true, hardMax: 16e6 });
+  rslider(ptS, 'Opacity', 'opacity', { min: 0.0005, max: 1, log: true, step: 0.0001, hardMax: 1,
     title: 'Per-voxel opacity: normalised by particles-per-voxel, so the particle count changes noise, not brightness' });
-  const colS = section(pSec, 'Colour', true);
+  const colS = section(ptS, 'Colour', true);
   cc(colS, 'Colour', 'color');
   cc(colS, 'Colour 2', 'color2');
   rslider(colS, 'Intensity → colour', 'colorMix', { min: 0, max: 1, step: 0.01 });
   rslider(colS, 'Variation', 'colorVar', { min: 0, max: 1, step: 0.01 });
-  const intS = section(pSec, 'Intensity', true);
-  rslider(intS, 'Window low', 'winLo', { min: 0, max: 255, int: true, title: 'Intensities below this are culled' });
+  const intS = section(ptS, 'Intensity', true);
+  rslider(intS, 'Window low', 'winLo', { min: 0, max: 255, int: true, title: 'Intensities below this are culled (shared with the surface Iso threshold)' });
   rslider(intS, 'Window high', 'winHi', { min: 0, max: 255, int: true });
   rslider(intS, '→ density', 'iDensity', { min: 0, max: 1, step: 0.01 });
   rslider(intS, '→ size', 'iSize', { min: 0, max: 1, step: 0.01 });
   rslider(intS, '→ opacity', 'iOpacity', { min: 0, max: 1, step: 0.01 });
-  const shS = section(pSec, 'Shape', true);
+  const shS = section(ptS, 'Shape', true);
   rslider(shS, 'Min size', 'sizeMin', { min: 0.05, max: 10, log: true, step: 0.01, title: 'voxel units' });
   rslider(shS, 'Max size', 'sizeMax', { min: 0.05, max: 10, log: true, step: 0.01, title: 'voxel units' });
   rslider(shS, 'Stretch', 'stretch', { min: 1, max: 30, log: true, step: 0.01 });
@@ -366,6 +478,21 @@ async function initUI() {
   rslider(shS, 'Position jitter', 'posJitter', { min: 0, max: 4, step: 0.01, title: 'voxel units; 1 = fill exactly one voxel' });
   rslider(shS, 'Edge softness', 'softness', { min: 0, max: 1, step: 0.01 });
   rslider(shS, 'Brush', 'brush', { min: 0, max: 1, step: 0.01 });
+
+  // ---- surface controls (Display = Surface / Both); the surface uses only these
+  const sfS = section(pSec, 'Surface', true);
+  groups.surface = sfS.parentElement;
+  cc(sfS, 'Colour', 'surfColor');
+  rslider(sfS, 'Iso threshold', 'winLo', { min: 0, max: 255, int: true,
+    title: 'Surface = region voxels with intensity ≥ this value. Shared with the particles\' Window low.' });
+  rslider(sfS, 'Resolution %', 'meshRes', { min: 20, max: 200, int: true,
+    title: 'Mesh cell size relative to the voxel grid: 100% = one cell per voxel; lower = coarser mesh with fewer, larger quads; above 100% = finer, smoother mesh (up to 8x the quads and meshing time at 200%), with no extra detail beyond the scan' });
+  rslider(sfS, 'Smoothing', 'smooth', { min: 0, max: 5, step: 0.05,
+    title: 'Gaussian blur (sigma, voxels) of the region mask before meshing at 0.5; thin structures thin out and vanish at high values' });
+  rslider(sfS, 'Offset', 'offset', { min: -3, max: 3, step: 0.05,
+    title: 'Move the surface along its normals (voxels, + = outward). Instant; also applied to OBJ export' });
+  meshInfoEl = h('div', { class: 'hint' });
+  sfS.append(meshInfoEl);
   buttons(pSec, [['Reset selected', () => {
     for (const n of sel()) { const r = app.vol.regions.find((x) => x.name === n); app.rs[n] = regionDefaults(r, app.vol.regions); }
     markDirty(); refreshRegionPanel();
@@ -399,7 +526,7 @@ async function initUI() {
   ui.showFocus = checkbox(cSec, 'Show focus slab', () => app.global.showFocus, (v) => { app.global.showFocus = v; markDirty(); });
   buttons(cSec, [['Reset camera', resetCamera], ['Front', () => setView(0, 0)], ['Side', () => setView(Math.PI / 2, 0)], ['Top', () => setView(0, 1.55)]]);
 
-  const kSec = section(panel, 'Capture', false);
+  const kSec = section(panel, 'Capture · export', false);
   gslider(kSec, 'Width', 'capW', { min: 16, max: app.renderer.maxCapture, int: true, step: 1 }, () => { if (app.global.capLockAspect) lockCaptureAspect(); });
   ui.capH = slider(kSec, 'Height', { min: 16, max: app.renderer.maxCapture, int: true }, () => app.global.capH,
     (v) => { app.global.capH = v; if (app.global.capLockAspect) { app.global.capW = Math.round(v * canvas.width / canvas.height); ui.capW.refresh(); } persist(); });
@@ -415,7 +542,14 @@ async function initUI() {
   capUI.bar = h('div', { class: 'bar' });
   capUI.progress = h('div', { class: 'progress' }, capUI.bar);
   capUI.label = h('div', { class: 'hint' }, `Max ${app.renderer.maxCapture}px`);
-  kSec.append(capUI.progress, capUI.label);
+  capUI.links = h('div', { class: 'hint links' });
+  kSec.append(capUI.progress, capUI.label, capUI.links);
+  const objBtns = buttons(kSec, [['Export OBJ (visible regions)', () => exportOBJ(),
+    'Surface mesh of every visible region (whatever its Display mode) as one .obj in millimetres']]);
+  objUI.btn = objBtns.children[0];
+  objUI.label = h('div', { class: 'hint' });
+  objUI.links = h('div', { class: 'hint links' });
+  kSec.append(objUI.label, objUI.links);
 
   const prSec = section(panel, 'Presets', false);
   buttons(prSec, [
@@ -462,6 +596,7 @@ async function boot() {
     console.warn(e);
     return;
   }
+  app.surf = new SurfaceManager((id, mesh) => { app.renderer.setMesh(id, mesh); app.dirty = true; setTimeout(refreshMeshInfo, 0); });
   app.datasets = await loadIndex();
   await initUI();
   attachOrbit(canvas, app.cam, markDirty, resetCamera);

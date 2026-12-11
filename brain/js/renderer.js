@@ -1,8 +1,11 @@
 // WebGL2 particle renderer with progressive accumulation.
-import { PARTICLE_VS, PARTICLE_FS, FULLSCREEN_VS, COPY_FS, DISPLAY_FS } from './shaders.js';
+import { PARTICLE_VS, PARTICLE_FS, SURFACE_VS, SURFACE_FS, FULLSCREEN_VS, COPY_FS, DISPLAY_FS } from './shaders.js';
 import { transformPoint } from './camera.js';
 
 const VOX_W = 4096;
+const BOTH_DEPTH_BIAS = 2.0;   // voxels: particles of a "both" region within this shell show over its own surface
+
+function halton(i, b) { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; }
 
 function compile(gl, type, src) {
   const s = gl.createShader(type);
@@ -53,10 +56,39 @@ export class Renderer {
     this.part = program(gl, PARTICLE_VS, PARTICLE_FS);
     this.copy = program(gl, FULLSCREEN_VS, COPY_FS);
     this.disp = program(gl, FULLSCREEN_VS, DISPLAY_FS);
+    this.surf = program(gl, SURFACE_VS, SURFACE_FS);
     this.vao = gl.createVertexArray();
     this.vol = null;
     this.tex = {};
+    this.meshes = new Map();   // region id -> { vao, bufs, n (indices) }
   }
+
+  // ---- surface meshes -------------------------------------------------
+  setMesh(id, m) {
+    const gl = this.gl;
+    this.deleteMesh(id);
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buf = (target, data) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
+    const bp = buf(gl.ARRAY_BUFFER, m.pos);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const bn = buf(gl.ARRAY_BUFFER, m.nrm);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+    const bi = buf(gl.ELEMENT_ARRAY_BUFFER, m.tris);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this.meshes.set(id, { vao, bufs: [bp, bn, bi], n: m.tris.length });
+  }
+
+  deleteMesh(id) {
+    const m = this.meshes.get(id);
+    if (!m) return;
+    this.gl.deleteVertexArray(m.vao);
+    for (const b of m.bufs) this.gl.deleteBuffer(b);
+    this.meshes.delete(id);
+  }
+
+  clearMeshes() { for (const id of [...this.meshes.keys()]) this.deleteMesh(id); }
 
   // ---- volume upload --------------------------------------------------
   setVolume(vol) {
@@ -161,12 +193,47 @@ export class Renderer {
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
+    // per-pass sub-pixel jitter (Halton 2,3) of the projection: accumulated passes anti-alias
+    // surface edges; particles get the same jitter so they stay registered
+    const proj = new Float32Array(scene.proj);
+    proj[8] -= (halton(k + 1, 2) - 0.5) * 2 / T.w;
+    proj[9] -= (halton(k + 1, 3) - 0.5) * 2 / T.h;
+    const c = transformPoint(scene.view, [0, 0, 0]);
+
+    // opaque surfaces first (depth test + write, no blending)
+    let surfTris = 0;
+    const surfRegions = scene.regions.filter((r) => r.s.visible && r.s.display && r.s.display !== 'particles' && this.meshes.has(r.rid) && this.meshes.get(r.rid).n);
+    if (surfRegions.length) {
+      const S = this.surf, su = S.u;
+      gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
+      gl.useProgram(S.p);
+      gl.uniformMatrix4fv(su.uView, false, scene.view);
+      gl.uniformMatrix4fv(su.uProj, false, proj);
+      gl.uniform2f(su.uDepthRef, -c[2], scene.radius);
+      gl.uniform2f(su.uClip, g.clipNear, g.clipFar);
+      gl.uniform1f(su.uExposure, g.exposure);
+      for (const r of surfRegions) {
+        const m = this.meshes.get(r.rid);
+        // surfaces use only their own settings (surface colour, offset); particle look settings never apply
+        gl.uniform3fv(su.uCol, hexToRgb(r.s.surfColor || r.s.color));
+        gl.uniform1f(su.uOffset, +r.s.offset || 0);
+        gl.bindVertexArray(m.vao);
+        gl.drawElements(gl.TRIANGLES, m.n, gl.UNSIGNED_INT, 0);
+        surfTris += m.n / 3;
+      }
+      gl.bindVertexArray(null);
+    }
+    this.lastSurfTris = surfTris;
+
     const mode = g.blend === 'screen' ? 1 : g.blend === 'over' ? 2 : 0;
     if (mode === 2) {
       gl.disable(gl.BLEND);
       gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
     } else {
-      gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+      // particles are occluded by surfaces (test only, no write) but not by each other
+      if (surfRegions.length) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); } else gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
       gl.enable(gl.BLEND);
       gl.blendEquation(gl.FUNC_ADD);
       if (mode === 0) gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -182,12 +249,11 @@ export class Renderer {
     bind(3, gl.TEXTURE_3D, this.tex.tan, u.uTan);
 
     gl.uniformMatrix4fv(u.uView, false, scene.view);
-    gl.uniformMatrix4fv(u.uProj, false, scene.proj);
+    gl.uniformMatrix4fv(u.uProj, false, proj);
     gl.uniform3f(u.uDims, vol.dims[0], vol.dims[1], vol.dims[2]);
     gl.uniform3f(u.uDirDims, vol.dirDims[0], vol.dirDims[1], vol.dirDims[2]);
     gl.uniform2f(u.uViewportPx, T.w, T.h);
     gl.uniform1f(u.uTanHalfFov, Math.tan(scene.fovDeg * Math.PI / 360));
-    const c = transformPoint(scene.view, [0, 0, 0]);
     gl.uniform2f(u.uDepthRef, -c[2], scene.radius);
     gl.uniform2f(u.uClip, g.clipNear, g.clipFar);
     gl.uniform3f(u.uDof, g.dofFocus, g.dofRange, g.dofBlur);
@@ -200,7 +266,8 @@ export class Renderer {
     for (const r of scene.regions) {
       const s = r.s;
       const n = Math.max(0, Math.round(s.count * g.countMul));
-      if (!s.visible || n === 0 || r.count === 0) continue;
+      if (!s.visible || n === 0 || r.count === 0 || s.display === 'surface') continue;
+      gl.uniform1f(u.uDepthBias, s.display === 'both' && this.meshes.has(r.rid) ? BOTH_DEPTH_BIAS : 0);
       gl.uniform1i(u.uRegion, r.rid);
       gl.uniform1i(u.uStart, r.start);
       gl.uniform1i(u.uCount, r.count);

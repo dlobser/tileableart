@@ -1,5 +1,6 @@
 // Defaults, persistence (localStorage + JSON file) for global / camera / region settings.
 import { DEFAULT_CAMERA } from './camera.js';
+import { saveBlob } from './save.js';
 
 const LS_KEY = 'mriParticles.v1';
 export const DEFAULT_TOTAL = 1.5e6;
@@ -12,7 +13,9 @@ export const DEFAULT_GLOBAL = {
 };
 
 export const REGION_KEYS = ['visible', 'count', 'color', 'color2', 'colorMix', 'colorVar', 'opacity', 'winLo', 'winHi',
-  'iDensity', 'iSize', 'iOpacity', 'sizeMin', 'sizeMax', 'stretch', 'orient', 'angleJitter', 'posJitter', 'softness', 'brush'];
+  'iDensity', 'iSize', 'iOpacity', 'sizeMin', 'sizeMax', 'stretch', 'orient', 'angleJitter', 'posJitter', 'softness', 'brush',
+  'display', 'surfColor', 'smooth', 'meshRes', 'offset'];
+export const DISPLAY_MODES = ['particles', 'surface', 'both'];
 
 function lighten(hex, f) {
   const v = parseInt(hex.slice(1), 16);
@@ -49,6 +52,9 @@ export function regionDefaults(region, allRegions) {
     iDensity: dark ? 0 : 0.5, iSize: 0, iOpacity: dark ? 0 : 0.5,
     sizeMin: 0.6, sizeMax: 1.4, stretch: 1, orient: 'none', angleJitter: 0.1, posJitter: 1,
     softness: 0.6, brush: 0,
+    // isosurface: Window low is the iso threshold, smooth = blur sigma (voxels), meshRes = cell size as % of
+    // the voxel grid, offset = displacement along normals (voxels, + outward)
+    display: 'particles', surfColor: region.color || '#cccccc', smooth: 1, meshRes: 100, offset: 0,
   };
   for (const k of REGION_KEYS) if (k in nm) d[k] = nm[k];
   // counts split by voxel count with per-name weighting; small regions get a floor
@@ -88,16 +94,20 @@ export function mergeCamera(src) {
 export function mergeRegion(defaults, src) {
   const r = { ...defaults };
   if (src) for (const k of REGION_KEYS) if (k in src && typeof src[k] === typeof r[k]) r[k] = src[k];
+  // presets from before surfColor existed: the surface took the particle colour
+  if (src && !('surfColor' in src) && typeof src.color === 'string') r.surfColor = src.color;
+  if (!DISPLAY_MODES.includes(r.display)) r.display = 'particles';
+  if (!/^#[0-9a-f]{6}$/i.test(r.surfColor)) r.surfColor = defaults.color || '#cccccc';
+  const num = (k, def, lo, hi) => { r[k] = Number.isFinite(r[k]) ? Math.max(lo, Math.min(hi, r[k])) : def; };
+  num('smooth', 1, 0, 5);
+  num('meshRes', 100, 20, 200);
+  num('offset', 0, -3, 3);
   return r;
 }
 
 export function downloadJSON(obj, filename) {
   const blob = new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  return saveBlob(blob, filename, 'json');
 }
 
 export function pickJSONFile() {

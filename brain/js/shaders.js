@@ -38,6 +38,7 @@ uniform vec2 uWin;         // normalised [0,1] intensity window
 uniform float uIDens, uISize, uIOpac;
 uniform float uSizeMin, uSizeMax, uStretch, uAngleJit, uPosJit;
 uniform int uOrient;       // 0 none, 1 tangent, 2 normal
+uniform float uDepthBias;  // view units towards the camera, depth only (lets "both" particles sit on their own surface)
 
 out vec2 vUV;
 out vec4 vCol;
@@ -113,6 +114,10 @@ void main() {
   vec2 c = CORNERS[gl_VertexID];
   vc.xy += ax * (c.x * hl) + pe * (c.y * hw);
   gl_Position = uProj * vc;
+  if (uDepthBias > 0.0) {
+    vec4 pb = uProj * vec4(vc.xy, vc.z + uDepthBias, 1.0);
+    gl_Position.z = pb.z / pb.w * gl_Position.w;
+  }
   vUV = c;
   vCol = vec4(col, alpha);
   vId = h;
@@ -156,6 +161,49 @@ void main() {
   } else {
     o = vec4(vCol.rgb * alpha, alpha);
   }
+}
+`;
+
+// Opaque isosurfaces (world-space positions/normals from the meshing worker).
+export const SURFACE_VS = /* glsl */`#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNrm;
+uniform mat4 uView, uProj;
+uniform float uOffset;     // displacement along the vertex normal (voxels, + outward)
+out vec3 vPos;
+out vec3 vN;
+void main() {
+  vec4 vc = uView * vec4(aPos + aNrm * uOffset, 1.0);
+  vPos = vc.xyz;
+  vN = mat3(uView) * aNrm;
+  gl_Position = uProj * vc;
+}
+`;
+
+export const SURFACE_FS = /* glsl */`#version 300 es
+precision highp float;
+in vec3 vPos;
+in vec3 vN;
+uniform vec3 uCol;
+uniform vec2 uDepthRef;    // (view depth of volume centre, bounding radius)
+uniform vec2 uClip;        // normalised near/far
+uniform float uExposure;
+out vec4 o;
+void main() {
+  float nd = (-vPos.z - (uDepthRef.x - uDepthRef.y)) / (2.0 * uDepthRef.y);
+  if (nd < uClip.x || nd > uClip.y) discard;
+  vec3 col;
+  if (gl_FrontFacing) {
+    // camera headlight: lambert + ambient + a little specular (half vector = light = view direction)
+    vec3 n = normalize(vN), l = normalize(-vPos);
+    float d = max(dot(n, l), 0.0);
+    col = uCol * (0.2 + 0.8 * d) + vec3(0.22) * pow(d, 40.0);
+  } else {
+    col = uCol * 0.3 + 0.02;   // inside of a clipped-open surface: darker, flat
+  }
+  // the display pass multiplies by exposure; surfaces are meant to look the same at any exposure
+  o = vec4(col / max(uExposure, 1e-3), 1.0);
 }
 `;
 
