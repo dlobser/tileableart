@@ -1,0 +1,92 @@
+// Minimal column-major mat4 helpers + orbit camera.
+
+export function perspective(fovyRad, aspect, near, far) {
+  const f = 1 / Math.tan(fovyRad / 2), nf = 1 / (near - far);
+  return new Float32Array([
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far + near) * nf, -1,
+    0, 0, 2 * far * near * nf, 0,
+  ]);
+}
+
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+export function lookAt(eye, target, up) {
+  const z = norm(sub(eye, target));
+  const x = norm(cross(up, z));
+  const y = cross(z, x);
+  return new Float32Array([
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -dot(x, eye), -dot(y, eye), -dot(z, eye), 1,
+  ]);
+}
+
+export function transformPoint(m, p) {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+  ];
+}
+
+export const DEFAULT_CAMERA = { yaw: 0.55, pitch: 0.18, distScale: 1.0, target: [0, 0, 0] };
+
+// Orbit camera. distance is stored relative to the "fit" distance of the
+// volume's bounding sphere (distScale = 1 frames the whole sphere).
+export class OrbitCamera {
+  constructor(state) { this.set(state || DEFAULT_CAMERA); this.radius = 100; this.fovDeg = 35; }
+  set(s) {
+    this.yaw = s.yaw; this.pitch = s.pitch; this.distScale = s.distScale; this.target = [...s.target];
+  }
+  get() { return { yaw: this.yaw, pitch: this.pitch, distScale: this.distScale, target: [...this.target] }; }
+  fitDistance() { return this.radius / Math.sin((this.fovDeg * Math.PI / 180) / 2) * 1.05; }
+  distance() { return this.fitDistance() * this.distScale; }
+  eye() {
+    const d = this.distance(), cp = Math.cos(this.pitch);
+    return [this.target[0] + d * cp * Math.sin(this.yaw), this.target[1] + d * Math.sin(this.pitch),
+      this.target[2] + d * cp * Math.cos(this.yaw)];
+  }
+  view() { return lookAt(this.eye(), this.target, [0, 1, 0]); }
+  proj(aspect) {
+    const d = this.distance();
+    const near = Math.max(0.1, d - this.radius * 4), far = d + this.radius * 4;
+    return perspective(this.fovDeg * Math.PI / 180, aspect, Math.max(near, d * 0.01), far);
+  }
+  rotate(dx, dy) {
+    this.yaw -= dx * 0.006;
+    this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.006));
+  }
+  pan(dx, dy, viewportH) {
+    const v = this.view();
+    const right = [v[0], v[4], v[8]], up = [v[1], v[5], v[9]];
+    const unitsPerPx = 2 * this.distance() * Math.tan(this.fovDeg * Math.PI / 360) / viewportH;
+    for (let i = 0; i < 3; i++) this.target[i] += (-dx * right[i] + dy * up[i]) * unitsPerPx;
+  }
+  zoom(delta) { this.distScale = Math.max(0.05, Math.min(20, this.distScale * Math.exp(delta * 0.0012))); }
+}
+
+export function attachOrbit(el, cam, onChange, onReset) {
+  let mode = null, lx = 0, ly = 0;
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  el.addEventListener('pointerdown', (e) => {
+    mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? 'pan' : 'rot';
+    lx = e.clientX; ly = e.clientY; el.setPointerCapture(e.pointerId);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!mode) return;
+    const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
+    if (mode === 'rot') cam.rotate(dx, dy); else cam.pan(dx, dy, el.clientHeight);
+    onChange();
+  });
+  const end = (e) => { mode = null; try { el.releasePointerCapture(e.pointerId); } catch (_) { /* not captured */ } };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('wheel', (e) => { e.preventDefault(); cam.zoom(e.deltaY); onChange(); }, { passive: false });
+  el.addEventListener('dblclick', () => { onReset(); });
+}

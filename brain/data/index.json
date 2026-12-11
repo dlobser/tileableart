@@ -1,0 +1,12 @@
+{
+ "datasets": [
+  {
+   "name": "phantom",
+   "path": "data/phantom"
+  },
+  {
+   "name": "scan",
+   "path": "data/scan"
+  }
+ ]
+}

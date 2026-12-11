@@ -1,0 +1,115 @@
+// Defaults, persistence (localStorage + JSON file) for global / camera / region settings.
+import { DEFAULT_CAMERA } from './camera.js';
+
+const LS_KEY = 'mriParticles.v1';
+export const DEFAULT_TOTAL = 1.5e6;
+
+export const DEFAULT_GLOBAL = {
+  blend: 'add', background: '#000000', exposure: 1.8, sizeMul: 1.0, countMul: 1.0,
+  seed: 1, fovDeg: 35, previewPasses: 32, dragQuality: 0.3,
+  clipNear: 0, clipFar: 1, dofFocus: 0.5, dofRange: 0.3, dofBlur: 0, showFocus: false,
+  capW: 3840, capH: 2160, capPasses: 128, capTransparent: false, capLockAspect: false,
+};
+
+export const REGION_KEYS = ['visible', 'count', 'color', 'color2', 'colorMix', 'colorVar', 'opacity', 'winLo', 'winHi',
+  'iDensity', 'iSize', 'iOpacity', 'sizeMin', 'sizeMax', 'stretch', 'orient', 'angleJitter', 'posJitter', 'softness', 'brush'];
+
+function lighten(hex, f) {
+  const v = parseInt(hex.slice(1), 16);
+  const c = [(v >> 16) & 255, (v >> 8) & 255, v & 255].map((x) => Math.round(x + (255 - x) * f));
+  return '#' + c.map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+// Per-name look tweaks applied on top of the generic defaults.
+const NAMED = {
+  // tuned on the ~1 mm real scan (longer paths in voxels than the 128^3 phantom)
+  scalp: { opacity: 0.006, share: 0.6, iDensity: 0.3 },
+  skull: { visible: false, winLo: 0, iDensity: 0, iOpacity: 0, iSize: 0, opacity: 0.008, share: 0.4 },
+  face: { opacity: 0.007, share: 0.6 },
+  neck: { opacity: 0.004, share: 0.4 },
+  csf: { opacity: 0.004, share: 0.5, winLo: 0, iDensity: 0, iOpacity: 0 },
+  cortex: { opacity: 0.014, share: 1.4 },
+  'white matter': { opacity: 0.005, share: 1.0 },
+  ventricles: { opacity: 0.05, share: 3.0, winLo: 0, iDensity: 0, iOpacity: 0 },
+  'deep nuclei': { opacity: 0.03, share: 3.0 },
+  cerebellum: { opacity: 0.015, share: 1.6 },
+  brainstem: { opacity: 0.02, share: 2.0 },
+};
+
+// region: {id,name,color,voxels,stats:{p02,p50,p98}} -> default settings
+export function regionDefaults(region, allRegions) {
+  const key = region.name.toLowerCase();
+  const nm = NAMED[key] || {};
+  const st = region.stats || { p02: 10, p50: 120, p98: 240 };
+  const dark = st.p50 < 35;
+  const d = {
+    visible: true, count: 0, color: region.color || '#cccccc', color2: lighten(region.color || '#cccccc', 0.7),
+    colorMix: 0.5, colorVar: 0.15, opacity: 0.01,
+    winLo: dark ? 0 : Math.max(0, Math.round(st.p02 * 0.8)), winHi: Math.max(1, Math.min(255, Math.round(st.p98))),
+    iDensity: dark ? 0 : 0.5, iSize: 0, iOpacity: dark ? 0 : 0.5,
+    sizeMin: 0.6, sizeMax: 1.4, stretch: 1, orient: 'none', angleJitter: 0.1, posJitter: 1,
+    softness: 0.6, brush: 0,
+  };
+  for (const k of REGION_KEYS) if (k in nm) d[k] = nm[k];
+  // counts split by voxel count with per-name weighting; small regions get a floor
+  const w = (r) => (r.voxels || 0) * ((NAMED[r.name.toLowerCase()] || {}).share || 1);
+  const tot = allRegions.reduce((a, r) => a + w(r), 0) || 1;
+  d.count = Math.round(Math.max(20000, Math.min(4e6, DEFAULT_TOTAL * w(region) / tot)));
+  if (!region.voxels) d.count = 0;
+  return d;
+}
+
+export function loadStored() {
+  try { return JSON.parse(localStorage.getItem(LS_KEY)) || {}; } catch (_) { return {}; }
+}
+
+let saveTimer = 0;
+export function storeSoon(state) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (_) { /* quota */ }
+  }, 300);
+}
+
+export function clearStored() { localStorage.removeItem(LS_KEY); }
+
+export function mergeGlobal(src) {
+  const g = { ...DEFAULT_GLOBAL };
+  if (src) for (const k of Object.keys(DEFAULT_GLOBAL)) if (k in src && typeof src[k] === typeof g[k]) g[k] = src[k];
+  return g;
+}
+
+export function mergeCamera(src) {
+  const c = { ...DEFAULT_CAMERA, target: [...DEFAULT_CAMERA.target] };
+  if (src && typeof src.yaw === 'number') Object.assign(c, src, { target: [...(src.target || [0, 0, 0])] });
+  return c;
+}
+
+export function mergeRegion(defaults, src) {
+  const r = { ...defaults };
+  if (src) for (const k of REGION_KEYS) if (k in src && typeof src[k] === typeof r[k]) r[k] = src[k];
+  return r;
+}
+
+export function downloadJSON(obj, filename) {
+  const blob = new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+export function pickJSONFile() {
+  return new Promise((resolve, reject) => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = '.json,application/json';
+    inp.onchange = () => {
+      const f = inp.files[0];
+      if (!f) return resolve(null);
+      f.text().then((t) => resolve(JSON.parse(t))).catch(reject);
+    };
+    inp.click();
+  });
+}

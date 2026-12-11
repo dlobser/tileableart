@@ -1,0 +1,89 @@
+{
+ "name": "phantom",
+ "dims": [
+  128,
+  128,
+  128
+ ],
+ "spacing_mm": 1.5,
+ "orientation": "LPS",
+ "intensity": "intensity.bin",
+ "labels": "labels.bin",
+ "dirs": {
+  "dims": [
+   64,
+   64,
+   64
+  ],
+  "normal": "normal.bin",
+  "tangent": "tangent.bin"
+ },
+ "regions": [
+  {
+   "id": 1,
+   "name": "Scalp",
+   "color": "#d9a58c",
+   "voxels": 117712
+  },
+  {
+   "id": 2,
+   "name": "Skull",
+   "color": "#e8e2cf",
+   "voxels": 109810
+  },
+  {
+   "id": 3,
+   "name": "Face",
+   "color": "#e0a890",
+   "voxels": 33603
+  },
+  {
+   "id": 4,
+   "name": "Neck",
+   "color": "#c98f7a",
+   "voxels": 51193
+  },
+  {
+   "id": 5,
+   "name": "CSF",
+   "color": "#4fa3d9",
+   "voxels": 80811
+  },
+  {
+   "id": 6,
+   "name": "Cortex",
+   "color": "#e07a8f",
+   "voxels": 98877
+  },
+  {
+   "id": 7,
+   "name": "White matter",
+   "color": "#f2efe6",
+   "voxels": 199393
+  },
+  {
+   "id": 8,
+   "name": "Ventricles",
+   "color": "#5fd3e8",
+   "voxels": 4626
+  },
+  {
+   "id": 9,
+   "name": "Deep nuclei",
+   "color": "#f2b84b",
+   "voxels": 4572
+  },
+  {
+   "id": 10,
+   "name": "Cerebellum",
+   "color": "#b58be0",
+   "voxels": 22040
+  },
+  {
+   "id": 11,
+   "name": "Brainstem",
+   "color": "#8fd18a",
+   "voxels": 10039
+  }
+ ]
+}
