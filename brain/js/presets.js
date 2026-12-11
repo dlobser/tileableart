@@ -1,6 +1,7 @@
 // Defaults, persistence (localStorage + JSON file) for global / camera / region settings.
 import { DEFAULT_CAMERA } from './camera.js';
 import { saveBlob } from './save.js';
+import { defaultLights, MAX_LIGHTS } from './lighting.js';
 
 const LS_KEY = 'mriParticles.v1';
 export const DEFAULT_TOTAL = 1.5e6;
@@ -10,11 +11,15 @@ export const DEFAULT_GLOBAL = {
   seed: 1, fovDeg: 35, previewPasses: 32, dragQuality: 0.3,
   clipNear: 0, clipFar: 1, dofFocus: 0.5, dofRange: 0.3, dofBlur: 0, showFocus: false,
   capW: 3840, capH: 2160, capPasses: 128, capTransparent: false, capLockAspect: false,
+  // point lights (off by default: with lightOn false the image is exactly the unlit one)
+  lightOn: false, ambient: 0.12, headlight: 0.3, absScale: 1, scatter: 0.3, scatterWidth: 40, lmRes: 96, shadowHidden: false,
+  lights: defaultLights(),
 };
+export const LM_RESOLUTIONS = [64, 96, 128, 160];
 
 export const REGION_KEYS = ['visible', 'count', 'color', 'color2', 'colorMix', 'colorVar', 'opacity', 'winLo', 'winHi',
   'iDensity', 'iSize', 'iOpacity', 'sizeMin', 'sizeMax', 'stretch', 'orient', 'angleJitter', 'posJitter', 'softness', 'brush',
-  'display', 'surfColor', 'smooth', 'meshRes', 'offset'];
+  'display', 'surfColor', 'smooth', 'meshRes', 'offset', 'absorb'];
 export const DISPLAY_MODES = ['particles', 'surface', 'both'];
 
 function lighten(hex, f) {
@@ -26,17 +31,18 @@ function lighten(hex, f) {
 // Per-name look tweaks applied on top of the generic defaults.
 const NAMED = {
   // tuned on the ~1 mm real scan (longer paths in voxels than the 128^3 phantom)
-  scalp: { opacity: 0.006, share: 0.6, iDensity: 0.3 },
-  skull: { visible: false, winLo: 0, iDensity: 0, iOpacity: 0, iSize: 0, opacity: 0.008, share: 0.4 },
-  face: { opacity: 0.007, share: 0.6 },
-  neck: { opacity: 0.004, share: 0.4 },
-  csf: { opacity: 0.004, share: 0.5, winLo: 0, iDensity: 0, iOpacity: 0 },
-  cortex: { opacity: 0.014, share: 1.4 },
-  'white matter': { opacity: 0.005, share: 1.0 },
-  ventricles: { opacity: 0.05, share: 3.0, winLo: 0, iDensity: 0, iOpacity: 0 },
-  'deep nuclei': { opacity: 0.03, share: 3.0 },
-  cerebellum: { opacity: 0.015, share: 1.6 },
-  brainstem: { opacity: 0.02, share: 2.0 },
+  // absorb: light absorption for point-light shadows (1 = e^-3 through ~100 mm at full density)
+  scalp: { opacity: 0.006, share: 0.6, iDensity: 0.3, absorb: 1.2 },
+  skull: { visible: false, winLo: 0, iDensity: 0, iOpacity: 0, iSize: 0, opacity: 0.008, share: 0.4, absorb: 4 },
+  face: { opacity: 0.007, share: 0.6, absorb: 1.2 },
+  neck: { opacity: 0.004, share: 0.4, absorb: 1.2 },
+  csf: { opacity: 0.004, share: 0.5, winLo: 0, iDensity: 0, iOpacity: 0, absorb: 0.15 },
+  cortex: { opacity: 0.014, share: 1.4, absorb: 1 },
+  'white matter': { opacity: 0.005, share: 1.0, absorb: 1 },
+  ventricles: { opacity: 0.05, share: 3.0, winLo: 0, iDensity: 0, iOpacity: 0, absorb: 0.1 },
+  'deep nuclei': { opacity: 0.03, share: 3.0, absorb: 1 },
+  cerebellum: { opacity: 0.015, share: 1.6, absorb: 1 },
+  brainstem: { opacity: 0.02, share: 2.0, absorb: 1 },
 };
 
 // region: {id,name,color,voxels,stats:{p02,p50,p98}} -> default settings
@@ -55,6 +61,7 @@ export function regionDefaults(region, allRegions) {
     // isosurface: Window low is the iso threshold, smooth = blur sigma (voxels), meshRes = cell size as % of
     // the voxel grid, offset = displacement along normals (voxels, + outward)
     display: 'particles', surfColor: region.color || '#cccccc', smooth: 1, meshRes: 100, offset: 0,
+    absorb: 1,
   };
   for (const k of REGION_KEYS) if (k in nm) d[k] = nm[k];
   // counts split by voxel count with per-name weighting; small regions get a floor
@@ -82,7 +89,24 @@ export function clearStored() { localStorage.removeItem(LS_KEY); }
 export function mergeGlobal(src) {
   const g = { ...DEFAULT_GLOBAL };
   if (src) for (const k of Object.keys(DEFAULT_GLOBAL)) if (k in src && typeof src[k] === typeof g[k]) g[k] = src[k];
+  if (!LM_RESOLUTIONS.includes(g.lmRes)) g.lmRes = DEFAULT_GLOBAL.lmRes;
+  const lim = { ambient: [0, 1], headlight: [0, 1], absScale: [0.01, 10], scatter: [0, 1], scatterWidth: [5, 80] };
+  for (const [k, [lo, hi]] of Object.entries(lim)) g[k] = Number.isFinite(g[k]) ? Math.min(hi, Math.max(lo, g[k])) : DEFAULT_GLOBAL[k];
+  g.lights = mergeLights(src && src.lights);   // always a fresh copy (never share DEFAULT_GLOBAL.lights)
   return g;
+}
+
+export function mergeLights(src) {
+  const def = defaultLights();
+  return def.map((d, i) => {
+    const s = Array.isArray(src) ? src[i] : null, l = { ...d };
+    if (s && typeof s === 'object') for (const k of Object.keys(d)) if (k in s && typeof s[k] === typeof d[k]) l[k] = s[k];
+    if (!/^#[0-9a-f]{6}$/i.test(l.color)) l.color = d.color;
+    // same ranges as the Lighting panel sliders
+    const lim = { intensity: [0.01, 1000], x: [-400, 400], y: [-400, 400], z: [-400, 400], radius: [1, 100] };
+    for (const [k, [lo, hi]] of Object.entries(lim)) l[k] = Number.isFinite(l[k]) ? Math.min(hi, Math.max(lo, l[k])) : d[k];
+    return l;
+  }).slice(0, MAX_LIGHTS);
 }
 
 export function mergeCamera(src) {
@@ -102,6 +126,7 @@ export function mergeRegion(defaults, src) {
   num('smooth', 1, 0, 5);
   num('meshRes', 100, 20, 200);
   num('offset', 0, -3, 3);
+  num('absorb', defaults.absorb ?? 1, 0, 5);
   return r;
 }
 

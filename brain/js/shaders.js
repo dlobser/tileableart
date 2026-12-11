@@ -39,6 +39,10 @@ uniform float uIDens, uISize, uIOpac;
 uniform float uSizeMin, uSizeMax, uStretch, uAngleJit, uPosJit;
 uniform int uOrient;       // 0 none, 1 tangent, 2 normal
 uniform float uDepthBias;  // view units towards the camera, depth only (lets "both" particles sit on their own surface)
+uniform int uLightOn;      // point lights: colour *= ambient + sum colour_i * irradiance_i (light map)
+uniform sampler3D uLm;     // RGBA16F light map over the volume box, channel i = light i
+uniform float uAmbient;
+uniform vec3 uLCol[4];
 
 out vec2 vUV;
 out vec4 vCol;
@@ -108,6 +112,10 @@ void main() {
   vec3 col = mix(uColA, uColB, clamp(t * uColorMix, 0.0, 1.0));
   vec3 rv = vec3(u01(h), u01(h), u01(h)) - 0.5;
   col = max(col * (1.0 + uColorVar * (rv.x + rv.y + rv.z) * 0.8) + uColorVar * 0.35 * rv, 0.0);
+  if (uLightOn == 1) {
+    vec4 L = texture(uLm, p / uDims);
+    col *= uAmbient + uLCol[0] * L.x + uLCol[1] * L.y + uLCol[2] * L.z + uLCol[3] * L.w;
+  }
   if (uShowFocus == 1 && abs(nd - uDof.x) <= 0.5 * max(uDof.y, 0.01)) col = mix(col, vec3(0.2, 1.0, 0.35), 0.75);
   float alpha = clamp(uOpacity * mix(1.0, t, uIOpac) * aScale, 0.0, 1.0);
 
@@ -173,8 +181,12 @@ uniform mat4 uView, uProj;
 uniform float uOffset;     // displacement along the vertex normal (voxels, + outward)
 out vec3 vPos;
 out vec3 vN;
+out vec3 vW;               // world position (voxel units) and normal, for the point lights
+out vec3 vWN;
 void main() {
-  vec4 vc = uView * vec4(aPos + aNrm * uOffset, 1.0);
+  vW = aPos + aNrm * uOffset;
+  vWN = aNrm;
+  vec4 vc = uView * vec4(vW, 1.0);
   vPos = vc.xyz;
   vN = mat3(uView) * aNrm;
   gl_Position = uProj * vc;
@@ -183,18 +195,46 @@ void main() {
 
 export const SURFACE_FS = /* glsl */`#version 300 es
 precision highp float;
+precision highp sampler3D;
 in vec3 vPos;
 in vec3 vN;
+in vec3 vW;
+in vec3 vWN;
 uniform vec3 uCol;
 uniform vec2 uDepthRef;    // (view depth of volume centre, bounding radius)
 uniform vec2 uClip;        // normalised near/far
 uniform float uExposure;
+uniform int uLightOn;
+uniform sampler3D uLm;     // light map (see lighting.js)
+uniform vec3 uDims;
+uniform float uAmbient, uHeadlight;
+uniform vec3 uLCol[4];
+uniform vec4 uLW[4];       // light positions, world voxel units; w = enabled
 out vec4 o;
 void main() {
   float nd = (-vPos.z - (uDepthRef.x - uDepthRef.y)) / (2.0 * uDepthRef.y);
   if (nd < uClip.x || nd > uClip.y) discard;
   vec3 col;
-  if (gl_FrontFacing) {
+  if (uLightOn == 1) {
+    // point lights: irradiance from the light map sampled ~1.5 voxels off the surface (no self-shadowing),
+    // wrapped N.L toward each light; plus an adjustable share of the camera headlight
+    vec3 nw = normalize(vWN) * (gl_FrontFacing ? 1.0 : -1.0);
+    vec3 q = vW + nw * 1.5;
+    vec4 L = texture(uLm, vec3(q.x + 0.5 * uDims.x, -q.z + 0.5 * uDims.y, q.y + 0.5 * uDims.z) / uDims);
+    vec3 lit = vec3(uAmbient);
+    for (int i = 0; i < 4; i++) {
+      if (uLW[i].w < 0.5) continue;
+      float wrap = max((dot(nw, normalize(uLW[i].xyz - vW)) + 0.3) / 1.3, 0.0);
+      lit += uLCol[i] * L[i] * wrap;
+    }
+    if (gl_FrontFacing) {
+      vec3 n = normalize(vN), l = normalize(-vPos);
+      float d = max(dot(n, l), 0.0);
+      col = uCol * lit + uHeadlight * (uCol * (0.2 + 0.8 * d) + vec3(0.22) * pow(d, 40.0));
+    } else {
+      col = uCol * 0.5 * lit + uHeadlight * (uCol * 0.3 + 0.02);
+    }
+  } else if (gl_FrontFacing) {
     // camera headlight: lambert + ambient + a little specular (half vector = light = view direction)
     vec3 n = normalize(vN), l = normalize(-vPos);
     float d = max(dot(n, l), 0.0);

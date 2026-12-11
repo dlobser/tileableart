@@ -4,8 +4,9 @@ import { OrbitCamera, attachOrbit, DEFAULT_CAMERA } from './camera.js';
 import { h, section, slider, select, color, checkbox, buttons } from './ui.js';
 import {
   DEFAULT_GLOBAL, regionDefaults, loadStored, storeSoon, clearStored, mergeGlobal, mergeCamera,
-  mergeRegion, downloadJSON, pickJSONFile, REGION_KEYS,
+  mergeRegion, downloadJSON, pickJSONFile, REGION_KEYS, LM_RESOLUTIONS,
 } from './presets.js';
+import { MAX_LIGHTS } from './lighting.js';
 import { encodePNG } from './png.js';
 import { SurfaceManager } from './surfaces.js';
 import { pickSaveTarget, saveBlob, saveLinks, CANCELLED } from './save.js';
@@ -180,8 +181,10 @@ function frame(now) {
     const T = app.targets;
     const sc = sceneFor(T.w / T.h);
     if (interacting) sc.global = { ...sc.global, countMul: sc.global.countMul * sc.global.dragQuality };
+    updateLighting();
     app.drawn = app.renderer.renderPass(T, app.pass, sc);
     app.renderer.display(T, null, { exposure: app.global.exposure, background: app.global.background, transparent: false });
+    if (app.global.lightOn) app.renderer.lighting.drawGizmos(sc.view, sc.proj, app.global, T.w, T.h);
     app.pass++;
     if (app.lastFrameT) {
       const dt = now - app.lastFrameT;
@@ -198,6 +201,68 @@ function frame(now) {
     (tris ? ` · ${fmtN(tris)} surface tris` : '') +
     (busy.length ? ` · meshing ${busy.join(', ')}…` : '') +
     (app.renderer.floatBlend ? '' : ' · 16F accum');
+}
+
+// ---------------------------------------------------------------- lighting
+// rebuild the extinction volume / light map if anything they depend on changed (at most once per frame)
+function updateLighting() {
+  if (!app.global.lightOn || !app.vol) return;
+  const ms = app.renderer.lighting.update(app.global, app.vol.regions, app.rs);
+  if (ms && lightUI.info) {
+    const st = app.renderer.lighting.stats;
+    lightUI.info.textContent = `Light map ${st.dims.join('×')} · rebuilt in ${ms.toFixed(1)} ms (CPU submit)`;
+  }
+}
+
+// screen position (CSS px) of a world point, or null if behind the camera
+function toScreen(pw) {
+  const v = app.cam.view(), p = app.cam.proj(canvas.clientWidth / canvas.clientHeight);
+  const m = (M, x) => [0, 1, 2, 3].map((r) => M[r] * x[0] + M[4 + r] * x[1] + M[8 + r] * x[2] + M[12 + r] * x[3]);
+  const c = m(p, m(v, [...pw, 1]));
+  if (c[3] <= 0) return null;
+  return [(c[0] / c[3] * 0.5 + 0.5) * canvas.clientWidth, (0.5 - c[1] / c[3] * 0.5) * canvas.clientHeight];
+}
+
+// drag light markers in the view plane; a drag that starts on a marker does not orbit the camera
+function attachLightDrag() {
+  let drag = null;
+  canvas.parentElement.addEventListener('pointerdown', (e) => {
+    if (e.target !== canvas || !app.global.lightOn || !app.vol || e.button !== 0) return;
+    const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top, sp = app.vol.spacing;
+    let best = -1, bd = 12;
+    app.global.lights.forEach((l, i) => {
+      if (!l.on) return;
+      const s = toScreen([l.x / sp, l.y / sp, l.z / sp]);
+      if (s) { const d = Math.hypot(s[0] - mx, s[1] - my); if (d < bd) { bd = d; best = i; } }
+    });
+    if (best < 0) return;
+    e.stopPropagation(); e.preventDefault();
+    const v = app.cam.view(), l = app.global.lights[best];
+    // view-space depth of the light; moves happen in the plane at that depth
+    const depth = -(v[2] * l.x / sp + v[6] * l.y / sp + v[10] * l.z / sp + v[14]);
+    drag = { i: best, depth, lx: e.clientX, ly: e.clientY, id: e.pointerId };
+    canvas.setPointerCapture(e.pointerId);
+  }, true);
+  const move = (e) => {
+    if (!drag) return;
+    const v = app.cam.view(), l = app.global.lights[drag.i], sp = app.vol.spacing;
+    const upp = 2 * drag.depth * Math.tan(app.global.fovDeg * Math.PI / 360) / canvas.clientHeight * sp;   // mm per CSS px
+    const dx = (e.clientX - drag.lx) * upp, dy = -(e.clientY - drag.ly) * upp;
+    drag.lx = e.clientX; drag.ly = e.clientY;
+    const right = [v[0], v[4], v[8]], up = [v[1], v[5], v[9]];
+    const lim = 400;
+    l.x = Math.max(-lim, Math.min(lim, l.x + dx * right[0] + dy * up[0]));
+    l.y = Math.max(-lim, Math.min(lim, l.y + dx * right[1] + dy * up[1]));
+    l.z = Math.max(-lim, Math.min(lim, l.z + dx * right[2] + dy * up[2]));
+    for (const c of lightUI.ctl) c.refresh();
+    markDirty();
+  };
+  const end = () => { if (drag) { try { canvas.releasePointerCapture(drag.id); } catch (_) { /* not captured */ } drag = null; } };
+  // capture phase on window so the camera's own handlers never see a marker drag
+  window.addEventListener('pointermove', (e) => { if (drag) { e.stopPropagation(); move(e); } }, true);
+  window.addEventListener('pointerup', (e) => { if (drag) { e.stopPropagation(); end(); } }, true);
+  window.addEventListener('pointercancel', end, true);
+  app.lightDragging = () => !!drag;
 }
 
 // ---------------------------------------------------------------- capture
@@ -221,6 +286,7 @@ async function startCapture() {
   saveLinks(capUI.links, null);
   let T, out;
   try { T = R.createTargets(w, hh); out = R.createOutputTarget(w, hh); } catch (e) { alert('Capture failed: ' + e.message); return; }
+  updateLighting();
   app.capture = { T, out, k: 0, N: g.capPasses, ppf: 1, last: 0, cancel: false, scene: { ...sceneFor(w / hh), isCapture: true }, transparent: g.capTransparent, handle, name: captureName(w, hh) };
   capUI.progress.style.display = 'block';
   capUI.go.disabled = true; capUI.cancel.disabled = false;
@@ -324,6 +390,8 @@ const ui = {};        // global controls
 const rctl = [];      // region property controls
 const capUI = {};
 const objUI = {};
+const prUI = {};
+const lightUI = { ctl: [] };
 const groups = {};    // region property groups shown per Display mode
 let regionListEl, regionTitleEl, meshInfoEl;
 
@@ -399,6 +467,8 @@ function buildRegionList() {
   renderRegionRows();
 }
 
+const ABS_TITLE = 'Light absorption for point-light shadows. Extinction = Absorption x 0.03/mm x density (density as for the particles: 0 below Window low, else mix(1, windowed intensity, -> density)); Absorption 1 through 100 mm of full-density tissue leaves e^-3 (5%). Shared by particles and surface.';
+
 // bind a region control to the current selection
 function rget(k) { const n = sel(); return n.length ? app.rs[n[0]][k] : undefined; }
 function rset(k) {
@@ -468,6 +538,7 @@ async function initUI() {
   rslider(intS, '→ density', 'iDensity', { min: 0, max: 1, step: 0.01 });
   rslider(intS, '→ size', 'iSize', { min: 0, max: 1, step: 0.01 });
   rslider(intS, '→ opacity', 'iOpacity', { min: 0, max: 1, step: 0.01 });
+  rslider(intS, 'Absorption', 'absorb', { min: 0, max: 5, step: 0.01, title: ABS_TITLE });
   const shS = section(ptS, 'Shape', true);
   rslider(shS, 'Min size', 'sizeMin', { min: 0.05, max: 10, log: true, step: 0.01, title: 'voxel units' });
   rslider(shS, 'Max size', 'sizeMax', { min: 0.05, max: 10, log: true, step: 0.01, title: 'voxel units' });
@@ -489,6 +560,7 @@ async function initUI() {
     title: 'Mesh cell size relative to the voxel grid: 100% = one cell per voxel; lower = coarser mesh with fewer, larger quads; above 100% = finer, smoother mesh (up to 8x the quads and meshing time at 200%), with no extra detail beyond the scan' });
   rslider(sfS, 'Smoothing', 'smooth', { min: 0, max: 5, step: 0.05,
     title: 'Gaussian blur (sigma, voxels) of the region mask before meshing at 0.5; thin structures thin out and vanish at high values' });
+  rslider(sfS, 'Absorption', 'absorb', { min: 0, max: 5, step: 0.01, title: ABS_TITLE });
   rslider(sfS, 'Offset', 'offset', { min: -3, max: 3, step: 0.05,
     title: 'Move the surface along its normals (voxels, + = outward). Instant; also applied to OBJ export' });
   meshInfoEl = h('div', { class: 'hint' });
@@ -526,6 +598,33 @@ async function initUI() {
   ui.showFocus = checkbox(cSec, 'Show focus slab', () => app.global.showFocus, (v) => { app.global.showFocus = v; markDirty(); });
   buttons(cSec, [['Reset camera', resetCamera], ['Front', () => setView(0, 0)], ['Side', () => setView(Math.PI / 2, 0)], ['Top', () => setView(0, 1.55)]]);
 
+  // point lights
+  const lSec = section(panel, 'Lighting', false);
+  const lset = (k) => (v) => { app.global[k] = v; markDirty(); };
+  ui.lightOn = checkbox(lSec, 'Enable', () => app.global.lightOn, (v) => { app.global.lightOn = v; markDirty(); });
+  gslider(lSec, 'Ambient', 'ambient', { min: 0, max: 1, step: 0.01 });
+  gslider(lSec, 'Headlight', 'headlight', { min: 0, max: 1, step: 0.01, title: 'Share of the camera headlight on surfaces while lighting is enabled (with lighting off surfaces use the full headlight)' });
+  gslider(lSec, 'Absorption ×', 'absScale', { min: 0.01, max: 10, log: true, step: 0.01, title: 'Multiplies every region\'s Absorption' });
+  gslider(lSec, 'Scatter', 'scatter', { min: 0, max: 1, step: 0.01, title: 'Blend toward the scattered light (tissue-weighted blur of the light map) so shadows fill in softly; 0 = straight-line single scattering' });
+  gslider(lSec, 'Scatter width', 'scatterWidth', { min: 5, max: 80, log: true, step: 0.1, title: 'Reach of the scattered light: gaussian sigma in mm of the tissue-weighted average of nearby irradiance (light outside the tissue does not scatter in)' });
+  ui.lmRes = select(lSec, 'Light map', LM_RESOLUTIONS.map((r) => [String(r), r + ' max']), () => String(app.global.lmRes), (v) => { app.global.lmRes = +v; markDirty(); });
+  ui.shadowHidden = checkbox(lSec, 'Hidden regions cast shadows', () => app.global.shadowHidden, lset('shadowHidden'));
+  for (let i = 0; i < MAX_LIGHTS; i++) {
+    const ls = section(lSec, 'Light ' + (i + 1), i === 0);
+    const L = () => app.global.lights[i];
+    const lk = (k) => (v) => { L()[k] = v; markDirty(); };
+    const add = (c) => { lightUI.ctl.push(c); ui['light' + i + '_' + lightUI.ctl.length] = c; };
+    add(checkbox(ls, 'Enabled', () => L().on, lk('on')));
+    add(color(ls, 'Colour', () => L().color, lk('color')));
+    add(slider(ls, 'Intensity', { min: 0.01, max: 1000, log: true, step: 0.01, title: 'Intensity 1 gives irradiance 1 at 50 mm (inverse-square falloff)' }, () => L().intensity, lk('intensity')));
+    for (const [k, lbl] of [['x', 'X mm (left)'], ['y', 'Y mm (up)'], ['z', 'Z mm (face)']]) {
+      add(slider(ls, lbl, { min: -400, max: 400, step: 1, title: 'World axes in mm, origin at the volume centre: X right (patient left), Y up, Z toward the face. Markers can also be dragged in the view.' }, () => L()[k], lk(k)));
+    }
+    add(slider(ls, 'Source radius', { min: 1, max: 100, log: true, step: 0.1, title: 'mm; softens the falloff near the light: ref^2 / (r^2 + radius^2)' }, () => L().radius, lk('radius')));
+  }
+  lightUI.info = h('div', { class: 'hint' }, 'Drag a light marker in the view to move it in the view plane.');
+  lSec.append(lightUI.info);
+
   const kSec = section(panel, 'Capture · export', false);
   gslider(kSec, 'Width', 'capW', { min: 16, max: app.renderer.maxCapture, int: true, step: 1 }, () => { if (app.global.capLockAspect) lockCaptureAspect(); });
   ui.capH = slider(kSec, 'Height', { min: 16, max: app.renderer.maxCapture, int: true }, () => app.global.capH,
@@ -553,7 +652,21 @@ async function initUI() {
 
   const prSec = section(panel, 'Presets', false);
   buttons(prSec, [
-    ['Save JSON', () => downloadJSON({ format: 'mri-particles-preset', version: 1, dataset: app.dsName, global: app.global, camera: app.cam.get(), regions: app.rs }, `mri-preset-${app.dsName || 'none'}.json`)],
+    ['Save JSON', async () => {
+      // same route as PNG / OBJ: native save dialog first (inside the click), download link as fallback
+      const name = `mri-preset-${app.dsName || 'none'}.json`;
+      saveLinks(prUI.links, null);
+      try {
+        const handle = await pickSaveTarget(name, 'Preset JSON', 'application/json', '.json', app.savePicker);
+        if (handle === CANCELLED) { prUI.label.textContent = 'Save cancelled'; return; }
+        const preset = { format: 'mri-particles-preset', version: 1, dataset: app.dsName, global: app.global, camera: app.cam.get(), regions: app.rs };
+        const blob = new Blob([JSON.stringify(preset, null, 1)], { type: 'application/json' });
+        const res = await saveBlob(blob, name, 'json', handle);
+        window.__lastPreset = { blob, name, how: res.how };
+        prUI.label.textContent = res.how === 'file' ? `Saved ${res.name}` : `Download started: ${name}`;
+        saveLinks(prUI.links, res);
+      } catch (e) { prUI.label.textContent = 'Save failed: ' + e.message; }
+    }],
     ['Load JSON', async () => {
       try {
         const p = await pickJSONFile();
@@ -566,6 +679,9 @@ async function initUI() {
       applyPreset({ global: DEFAULT_GLOBAL, camera: DEFAULT_CAMERA, regions: {} }, true);
     }],
   ]);
+  prUI.label = h('div', { class: 'hint' });
+  prUI.links = h('div', { class: 'hint links' });
+  prSec.append(prUI.label, prUI.links);
   prSec.append(h('div', { class: 'hint' }, 'Settings auto-save in this browser. Region settings are keyed by region name.'));
 }
 
@@ -599,6 +715,7 @@ async function boot() {
   app.surf = new SurfaceManager((id, mesh) => { app.renderer.setMesh(id, mesh); app.dirty = true; setTimeout(refreshMeshInfo, 0); });
   app.datasets = await loadIndex();
   await initUI();
+  attachLightDrag();
   attachOrbit(canvas, app.cam, markDirty, resetCamera);
   app.interactUntil = 0;
   canvas.addEventListener('pointerdown', () => { app.dragging = true; });

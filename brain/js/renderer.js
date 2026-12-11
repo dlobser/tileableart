@@ -1,6 +1,7 @@
 // WebGL2 particle renderer with progressive accumulation.
 import { PARTICLE_VS, PARTICLE_FS, SURFACE_VS, SURFACE_FS, FULLSCREEN_VS, COPY_FS, DISPLAY_FS } from './shaders.js';
 import { transformPoint } from './camera.js';
+import { Lighting, MAX_LIGHTS } from './lighting.js';
 
 const VOX_W = 4096;
 const BOTH_DEPTH_BIAS = 2.0;   // voxels: particles of a "both" region within this shell show over its own surface
@@ -19,7 +20,7 @@ function compile(gl, type, src) {
   return s;
 }
 
-function program(gl, vs, fs) {
+export function program(gl, vs, fs) {
   const p = gl.createProgram();
   gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vs));
   gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fs));
@@ -61,6 +62,8 @@ export class Renderer {
     this.vol = null;
     this.tex = {};
     this.meshes = new Map();   // region id -> { vao, bufs, n (indices) }
+    this.lighting = new Lighting(gl, program);
+    this.lighting.renderer = this;
   }
 
   // ---- surface meshes -------------------------------------------------
@@ -123,6 +126,7 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8UI, VOX_W, rows, 0, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, vol.voxels);
     this.tex.vox = t;
+    this.lighting.setVolume(vol);
   }
 
   // ---- render targets ------------------------------------------------
@@ -213,6 +217,7 @@ export class Renderer {
       gl.uniform2f(su.uDepthRef, -c[2], scene.radius);
       gl.uniform2f(su.uClip, g.clipNear, g.clipFar);
       gl.uniform1f(su.uExposure, g.exposure);
+      this._lightUniforms(su, g, true);
       for (const r of surfRegions) {
         const m = this.meshes.get(r.rid);
         // surfaces use only their own settings (surface colour, offset); particle look settings never apply
@@ -261,6 +266,7 @@ export class Renderer {
     gl.uniform1ui(u.uSeed, (g.seed + k) >>> 0);
     gl.uniform1i(u.uMode, mode);
     gl.uniform1i(u.uShowFocus, g.showFocus && !scene.isCapture ? 1 : 0);
+    this._lightUniforms(u, g, false);
 
     let drawn = 0;
     for (const r of scene.regions) {
@@ -310,6 +316,30 @@ export class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.disable(gl.BLEND);
     return drawn;
+  }
+
+  // point-light uniforms; the light map always sits on unit 6 (a sampler3D must not share a unit with
+  // the particle program's other sampler types, even when lighting is off)
+  _lightUniforms(u, g, surface) {
+    const gl = this.gl, Lt = this.lighting;
+    const on = !!(g.lightOn && Lt.ready && Lt.lmTex);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_3D, on ? Lt.lmTex : null);
+    gl.uniform1i(u.uLm, 6);
+    gl.uniform1i(u.uLightOn, on ? 1 : 0);
+    if (!on) return;
+    gl.uniform1f(u.uAmbient, g.ambient);
+    const cols = new Float32Array(MAX_LIGHTS * 3), lw = new Float32Array(MAX_LIGHTS * 4), sp = this.vol.spacing;
+    g.lights.slice(0, MAX_LIGHTS).forEach((l, i) => {
+      if (l.on) cols.set(hexToRgb(l.color), i * 3);
+      lw.set([l.x / sp, l.y / sp, l.z / sp, l.on ? 1 : 0], i * 4);
+    });
+    gl.uniform3fv(u.uLCol, cols);
+    if (surface) {
+      gl.uniform1f(u.uHeadlight, g.headlight);
+      gl.uniform4fv(u.uLW, lw);
+      gl.uniform3f(u.uDims, ...this.vol.dims);
+    }
   }
 
   // composite accumulation to the screen (out=null) or an RGBA8 target
