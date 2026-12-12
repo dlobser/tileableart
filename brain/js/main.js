@@ -13,6 +13,12 @@ import { MAX_LIGHTS } from './lighting.js';
 import { encodePNG } from './png.js';
 import { SurfaceManager } from './surfaces.js';
 import { pickSaveTarget, saveBlob, saveLinks, CANCELLED } from './save.js';
+import { initUserScan } from './userscan.js';
+import { initHelp } from './help.js';
+
+const USER_DATASET = 'Your scan';   // the in-memory dataset loaded by the visitor (generic name only)
+const escHTML = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const dsSlug = () => String(app.dsName || 'none').replace(/[^\w.-]+/g, '_');
 
 const canvas = document.getElementById('view');
 const panel = document.getElementById('panel');
@@ -73,7 +79,9 @@ async function loadIndex() {
   }
 }
 
-async function loadVolume(entry) {
+// raw dataset files: fetched for index.json entries, already in memory for a loaded scan
+async function fetchDataset(entry) {
+  if (entry.mem) return entry.mem;
   const base = entry.path.replace(/\/$/, '') + '/';
   const meta = await (await fetch(base + 'volume.json', { cache: 'no-store' })).json();
   const [X, Y, Z] = meta.dims;
@@ -84,6 +92,19 @@ async function loadVolume(entry) {
     fetchBin(base + meta.intensity, n), fetchBin(base + meta.labels, n),
     fetchBin(base + meta.dirs.normal, nd), fetchBin(base + meta.dirs.tangent, nd),
   ]);
+  return { meta, intensity, labels, normal, tangent };
+}
+
+async function loadVolume(entry) { return buildVolume(await fetchDataset(entry)); }
+
+// shared by fetched and in-memory datasets: {meta, intensity, labels, normal, tangent} -> volume for the renderer
+function buildVolume({ meta, intensity, labels, normal, tangent }) {
+  const [X, Y, Z] = meta.dims;
+  const n = X * Y * Z;
+  const dd = meta.dirs.dims;
+  const nd = dd[0] * dd[1] * dd[2] * 3;
+  if (intensity.length !== n || labels.length !== n) throw new Error(`volume files do not match dims ${meta.dims.join('×')}`);
+  if (normal.length !== nd || tangent.length !== nd) throw new Error(`direction files do not match dirs.dims ${dd.join('×')}`);
 
   // histogram of intensity per label, voxel counts
   const hist = new Uint32Array(256 * 256);
@@ -123,7 +144,7 @@ async function selectDataset(name) {
   if (!entry) return;
   if (app.capture || app.seq) { ui.ds && ui.ds.refresh(); return; }   // never swap the volume under a running job
   stopPreview(); endScrub(false);
-  showMsg(`Loading <b>${name}</b>…`);
+  showMsg(`Loading <b>${escHTML(name)}</b>…`);
   try {
     const vol = await loadVolume(entry);
     app.renderer.setVolume(vol);
@@ -142,10 +163,34 @@ async function selectDataset(name) {
     buildRegionList();
     refreshAll();
     markDirty();
+    userScan && userScan.refreshSave();
   } catch (e) {
     console.warn(e);
-    showMsg(`Could not load dataset <b>${name}</b>: ${e.message}`);
+    showMsg(`Could not load dataset <b>${escHTML(name)}</b>: ${escHTML(e.message)}`);
+    app.loadError = e;
+    return false;
   }
+  return true;
+}
+
+// add (or replace) the visitor's in-memory dataset and show it
+async function addMemoryDataset(mem) {
+  if (app.capture || app.seq) throw new Error('Wait for the running render to finish first.');
+  const entry = { name: USER_DATASET, path: null, mem };
+  const i = app.datasets.findIndex((d) => d.name === USER_DATASET);
+  if (i >= 0) app.datasets[i] = entry; else app.datasets.push(entry);
+  refreshDatasetOptions();
+  if (!app.frameStarted) { app.frameStarted = true; requestAnimationFrame(frame); }
+  if (!(await selectDataset(USER_DATASET))) throw app.loadError;
+}
+app.addMemoryDataset = addMemoryDataset;
+
+function refreshDatasetOptions() {
+  if (!ui.ds) return;
+  const s = ui.ds.sel;
+  s.innerHTML = '';
+  for (const d of app.datasets) s.append(h('option', { value: d.name }, d.name));
+  ui.ds.refresh();
 }
 
 // ---------------------------------------------------------------- scene / loop
@@ -281,7 +326,7 @@ function lockCaptureAspect() {
   ui.capH && ui.capH.refresh();
 }
 
-const captureName = (w, hh) => `mri-particles-${app.dsName}-${w}x${hh}-s${app.global.seed}.png`;
+const captureName = (w, hh) => `mri-particles-${dsSlug()}-${w}x${hh}-s${app.global.seed}.png`;
 
 async function startCapture() {
   if (app.capture || app.seq || app.capPicking || !app.vol) return;
@@ -350,7 +395,7 @@ async function finishCapture(ok) {
 // Every frame is rendered from that start state; angle 0 is exactly the start camera, and the camera
 // is restored to it when the job ends or is cancelled.
 const orbUI = {};
-const seqPrefix = () => `${app.dsName}_orbit`;
+const seqPrefix = () => `${dsSlug()}_orbit`;
 const seqName = (i, n) => `${seqPrefix()}_${String(i + 1).padStart(Math.max(4, String(n).length), '0')}.png`;
 const fmtT = (ms) => {
   const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60);
@@ -654,7 +699,7 @@ async function exportOBJ() {
   if (!regs.length) { objUI.label.textContent = 'No visible regions to export'; return null; }
   app.exporting = true; objUI.btn.disabled = true;
   const t0 = performance.now();
-  const name = `${app.dsName}_surfaces.obj`;
+  const name = `${dsSlug()}_surfaces.obj`;
   try {
     // ask where to save first, while the click's user activation is still valid
     const handle = await pickSaveTarget(name, 'Wavefront OBJ', 'model/obj', '.obj', app.savePicker);
@@ -706,6 +751,7 @@ const objUI = {};
 const prUI = {};
 const lightUI = { ctl: [] };
 const groups = {};    // region property groups shown per Display mode
+let userScan = null;  // "Load your own scan" controls (userscan.js)
 let regionListEl, regionTitleEl, meshInfoEl;
 
 function refreshAll() {
@@ -810,6 +856,16 @@ async function initUI() {
   const dsSec = section(panel, 'Dataset');
   ui.ds = select(dsSec, 'Dataset', app.datasets.length ? app.datasets.map((d) => d.name) : [['', '(none)']],
     () => app.dsName || '', (v) => selectDataset(v));
+  userScan = initUserScan(dsSec, {
+    addDataset: addMemoryDataset,
+    isBusy: () => !!(app.capture || app.seq || app.capPicking || app.exporting),
+    currentMem: () => { const e = app.datasets.find((d) => d.name === app.dsName); return e && e.mem ? e.mem : null; },
+    savePicker: () => app.savePicker,
+  });
+  // test hook / console entry: [{name, buffer: ArrayBuffer}] -> summary (same path as drop / pickers)
+  app.loadScanFromBuffers = (list, opts) => userScan.loadFromBuffers(list, opts);
+  app.saveBakedDataset = () => userScan.saveBaked();
+  app.scanProcessor = userScan.processor;   // tests: cancel(), debugIso
 
   // regions
   const rSec = section(panel, 'Regions');
@@ -1023,7 +1079,7 @@ async function initUI() {
   buttons(prSec, [
     ['Save JSON', async () => {
       // same route as PNG / OBJ: native save dialog first (inside the click), download link as fallback
-      const name = `mri-preset-${app.dsName || 'none'}.json`;
+      const name = `mri-preset-${dsSlug()}.json`;
       saveLinks(prUI.links, null);
       try {
         const handle = await pickSaveTarget(name, 'Preset JSON', 'application/json', '.json', app.savePicker);
@@ -1093,6 +1149,7 @@ async function boot() {
   }
   app.surf = new SurfaceManager((id, mesh) => { app.renderer.setMesh(id, mesh); app.dirty = true; setTimeout(refreshMeshInfo, 0); });
   app.datasets = await loadIndex();
+  app.help = initHelp(panel.querySelector('.title'));
   await initUI();
   attachLightDrag();
   attachPivotDrag();
@@ -1103,11 +1160,12 @@ async function boot() {
   canvas.addEventListener('wheel', () => { app.interactUntil = performance.now() + 250; }, { passive: true });
   new ResizeObserver(() => { app.dirty = true; }).observe(canvas);
   if (!app.datasets.length) {
-    showMsg('No baked datasets found.<br>Run <code>python tools/make_phantom.py</code> or bake a scan into <code>data/&lt;name&gt;/</code> and list it in <code>data/index.json</code>.');
+    showMsg('No baked datasets found.<br>Load your own scan (left panel), or run <code>python tools/make_phantom.py</code> or bake a scan into <code>data/&lt;name&gt;/</code> and list it in <code>data/index.json</code>.');
     return;
   }
   const want = app.datasets.find((d) => d.name === stored.lastDataset) ? stored.lastDataset
     : (app.datasets.find((d) => d.name !== 'phantom') || app.datasets[0]).name;
+  app.frameStarted = true;
   requestAnimationFrame(frame);
   await selectDataset(want);
 }

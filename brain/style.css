@@ -31,7 +31,7 @@ body { display: flex; }
 .row .lbl { width: 108px; flex: none; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row.mixed .lbl { color: #e0b050; font-style: italic; }
 .row input[type=range] { flex: 1; min-width: 0; accent-color: var(--acc); height: 14px; }
-.row select { flex: 1; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 2px; }
+.row select { flex: 1; min-width: 0; text-overflow: ellipsis; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 2px; }
 .row input[type=color] { width: 44px; height: 20px; border: 1px solid var(--line); background: none; padding: 0; }
 input.num { width: 64px; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 1px 3px; font: 11px ui-monospace, Consolas, monospace; }
 input.num.wide { flex: 1; width: auto; }
@@ -66,3 +66,45 @@ button:disabled { opacity: .45; cursor: default; }
 #pivot::before { left: 6px; top: -7px; width: 2px; height: 28px; }
 #pivot::after { top: 6px; left: -7px; height: 2px; width: 28px; }
 .readout { font: 11px ui-monospace, Consolas, monospace; color: var(--dim); margin: 2px 0 4px; }
+
+/* header help button */
+#panel .title { display: flex; align-items: center; justify-content: space-between; }
+.helpbtn { width: 22px; height: 22px; padding: 0; border-radius: 50%; font-weight: 700; line-height: 20px; }
+
+/* load your own scan */
+button.primary { background: #1f4f80; border-color: #2f6aa6; color: #fff; }
+button.primary:hover:not(:disabled) { background: #275f98; }
+.hint.privacy { color: #9fc4a0; }
+.hint.err, .scanlabel.err { color: #ff8a7a; }
+.scanlabel:empty { display: none; }
+#drop { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; pointer-events: none;
+  background: rgba(10, 20, 35, .78); }
+#drop.on { display: flex; }
+#drop > div { border: 2px dashed var(--acc); border-radius: 10px; padding: 34px 46px; text-align: center; font-size: 14px; color: var(--text); background: rgba(18, 19, 22, .85); }
+#drop .drop-title { font-size: 20px; font-weight: 600; color: #fff; margin-bottom: 6px; }
+#drop .drop-sub { color: #9fc4a0; margin-top: 8px; font-size: 12px; }
+
+/* help panel */
+#help { position: fixed; inset: 0; z-index: 40; display: none; align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); }
+#help.on { display: flex; }
+.help-card { position: relative; width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; outline: none;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+.help-body { padding: 6px 22px 18px; font-size: 12.5px; line-height: 1.5; }
+.help-body h2 { font-size: 16px; color: #fff; margin: 12px 0 6px; }
+.help-body h3 { font-size: 13px; color: #e8eaee; margin: 16px 0 4px; border-top: 1px solid var(--line); padding-top: 10px; }
+.help-body p, .help-body ul, .help-body ol { margin: 4px 0; }
+.help-body ul, .help-body ol { padding-left: 20px; }
+.help-body li { margin: 3px 0; }
+.help-body a { color: var(--acc); }
+.help-body code { background: #0c0d10; padding: 0 3px; border-radius: 2px; font: 11.5px ui-monospace, Consolas, monospace; }
+.help-body .code { position: relative; margin: 5px 0 6px; }
+.help-body pre { margin: 0; padding: 7px 64px 7px 9px; background: #0c0d10; border: 1px solid var(--line); border-radius: 3px;
+  overflow-x: auto; font: 11.5px/1.45 ui-monospace, Consolas, monospace; color: #cfe3ff; white-space: pre; }
+.help-body button.copy { position: absolute; top: 4px; right: 4px; padding: 1px 7px; font-size: 11px; }
+.help-close { position: sticky; top: 8px; float: right; margin: 8px 8px 0 0; width: 26px; height: 26px; padding: 0; font-size: 16px; line-height: 22px; z-index: 1; }
+#stackdlg { position: fixed; inset: 0; z-index: 45; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); }
+.stack-card { width: min(440px, calc(100vw - 32px)); padding: 14px 16px; }
+.stack-card h2 { margin: 0 0 6px; font-size: 15px; }
+.stack-card .row .lbl { width: 140px; }
+.stack-card input[type=number] { flex: 1; min-width: 0; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 2px 4px; }
+.stack-card .hint { margin: 8px 0; }
