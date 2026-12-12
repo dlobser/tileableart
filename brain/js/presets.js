@@ -8,7 +8,7 @@ export const DEFAULT_TOTAL = 1.5e6;
 
 export const DEFAULT_GLOBAL = {
   blend: 'add', background: '#000000', exposure: 1.8, sizeMul: 1.0, countMul: 1.0,
-  seed: 1, fovDeg: 35, previewPasses: 32, dragQuality: 0.3,
+  seed: 1, fovDeg: 35, previewPasses: 32, dragQuality: 0.3, cooldown: 0,
   clipNear: 0, clipFar: 1, dofFocus: 0.5, dofRange: 0.3, dofBlur: 0, showFocus: false,
   capW: 3840, capH: 2160, capPasses: 128, capTransparent: false, capLockAspect: false,
   // point lights (off by default: with lightOn false the image is exactly the unlit one)

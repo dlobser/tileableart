@@ -215,12 +215,32 @@ function resizeIfNeeded() {
   }
 }
 
+// GPU cooldown (global.cooldown, ms): after each pass wait until the GPU has really finished it
+// (fence sync), then leave it idle for the cooldown before submitting more work.
+const cool = { sync: null, until: 0 };
+function gpuResting(now) {
+  const gl = app.renderer.gl, ms = app.global.cooldown || 0;
+  if (!ms) { if (cool.sync) { gl.deleteSync(cool.sync); cool.sync = null; } cool.until = 0; return false; }
+  if (cool.sync) {
+    if (gl.clientWaitSync(cool.sync, 0, 0) === gl.TIMEOUT_EXPIRED) return true;
+    gl.deleteSync(cool.sync); cool.sync = null; cool.until = now + ms;
+  }
+  return now < cool.until;
+}
+function gpuWorked() {
+  if (!(app.global.cooldown > 0)) return;
+  const gl = app.renderer.gl;
+  if (cool.sync) gl.deleteSync(cool.sync);
+  cool.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  gl.flush();
+}
+
 function frame(now) {
   requestAnimationFrame(frame);
   if (!app.vol) return;
   updatePivotMarker();
-  if (app.seq) { seqStep(now); return; }
-  if (app.capture) { captureStep(now); return; }
+  if (app.seq) { if (app.seq.cancel || app.seq.busy || !gpuResting(now)) { seqStep(now); gpuWorked(); } return; }
+  if (app.capture) { if (app.capture.cancel || !gpuResting(now)) { captureStep(now); gpuWorked(); } return; }
   resizeIfNeeded();
   if (app.preview) previewStep(now);
   // while the camera is being dragged/zoomed (or an orbit preview plays), draw fewer particles
@@ -230,7 +250,7 @@ function frame(now) {
   else if (app.wasInteracting) { app.wasInteracting = false; app.dirty = true; }
   if (app.dirty) { app.pass = 0; app.dirty = false; }
   const N = app.global.previewPasses;
-  if (app.pass < N) {
+  if (app.pass < N && (interacting || !gpuResting(now))) {
     const T = app.targets;
     const sc = sceneFor(T.w / T.h);
     sc.global = viewGlobal();
@@ -240,6 +260,7 @@ function frame(now) {
     app.renderer.display(T, null, { exposure: app.global.exposure, background: app.global.background, transparent: false });
     if (app.global.lightOn) app.renderer.lighting.drawGizmos(sc.view, sc.proj, sc.global, T.w, T.h);
     app.pass++;
+    if (!interacting) gpuWorked();
     if (app.lastFrameT) {
       const dt = now - app.lastFrameT;
       if (dt > 0 && dt < 1000) app.fps = app.fps ? app.fps * 0.85 + (1000 / dt) * 0.15 : 1000 / dt;
@@ -354,7 +375,7 @@ function captureStep(now) {
   if (C.cancel) { finishCapture(false); return; }
   if (C.last) { const dt = now - C.last; if (dt < 30) C.ppf = Math.min(8, C.ppf + 1); else if (dt > 70) C.ppf = Math.max(1, C.ppf - 1); }
   C.last = now;
-  for (let i = 0; i < C.ppf && C.k < C.N; i++) R.renderPass(C.T, C.k++, C.scene);
+  for (let i = 0; i < (app.global.cooldown > 0 ? 1 : C.ppf) && C.k < C.N; i++) R.renderPass(C.T, C.k++, C.scene);
   capUI.bar.style.width = (100 * C.k / C.N).toFixed(1) + '%';
   capUI.label.textContent = `Capturing ${C.T.w}×${C.T.h}: pass ${C.k}/${C.N}`;
   statusEl.textContent = capUI.label.textContent;
@@ -601,7 +622,7 @@ function seqStep(now) {
   }
   if (J.last) { const dt = now - J.last; if (dt < 30) J.ppf = Math.min(8, J.ppf + 1); else if (dt > 70) J.ppf = Math.max(1, J.ppf - 1); }
   J.last = now;
-  for (let n = 0; n < J.ppf && J.k < J.P; n++) R.renderPass(J.T, J.k++, J.scene);
+  for (let n = 0; n < (app.global.cooldown > 0 ? 1 : J.ppf) && J.k < J.P; n++) R.renderPass(J.T, J.k++, J.scene);
   const done = J.i + J.k / J.P, el = performance.now() - J.t0;
   orbUI.bar.style.width = (100 * done / J.N).toFixed(1) + '%';
   orbUI.label.textContent = `Frame ${J.i + 1}/${J.N} · pass ${J.k}/${J.P} · ${J.scene.deg.toFixed(1)}° · elapsed ${fmtT(el)}` +
@@ -955,6 +976,7 @@ async function initUI() {
   gSec.append(seedRow);
   ui.seed = { refresh() { seedIn.value = app.global.seed; } };
   gslider(gSec, 'Preview passes', 'previewPasses', { min: 1, max: 512, log: true, int: true });
+  gslider(gSec, 'GPU cooldown ms', 'cooldown', { min: 0, max: 2000, step: 10, int: true, title: 'Pause after every render pass (preview, PNG capture and orbit sequences). The viewer waits for the GPU to finish the pass, then leaves it idle this long. 0 = off. Renders take longer but the GPU runs cooler.' });
   gslider(gSec, 'Drag quality', 'dragQuality', { min: 0.02, max: 1, log: true, step: 0.01, title: 'Particle count multiplier while orbiting / zooming' });
 
   const cSec = section(panel, 'Camera · clip · focus');
