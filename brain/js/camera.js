@@ -85,25 +85,60 @@ export class OrbitCamera {
     const unitsPerPx = 2 * this.distance() * Math.tan(this.fovDeg * Math.PI / 360) / viewportH;
     for (let i = 0; i < 3; i++) this.target[i] += (-dx * right[i] + dy * up[i]) * unitsPerPx;
   }
-  zoom(delta) { this.bake(); this.distScale = Math.max(0.05, Math.min(20, this.distScale * Math.exp(delta * 0.0012))); }
+  zoom(delta) { this.zoomBy(Math.exp(delta * 0.0012)); }
+  // multiply the distance by f (> 1 = further away)
+  zoomBy(f) { this.bake(); this.distScale = Math.max(0.05, Math.min(20, this.distScale * f)); }
 }
 
+// Pointer input with multi-pointer tracking: one pointer orbits (right / middle button or Shift pans),
+// two pointers pinch to zoom and drag their midpoint to pan. Every pointer keeps its own last position
+// and the two-finger baseline is rebuilt whenever the set of pointers changes, so adding or lifting a
+// finger never makes the camera jump.
 export function attachOrbit(el, cam, onChange, onReset) {
-  let mode = null, lx = 0, ly = 0;
+  const pts = new Map();   // pointerId -> { x, y } (last position)
+  let mode = null;         // 'rot' | 'pan' | 'pinch' | null
+  let pinch = null;        // { ids: [a, b], dist, mx, my }
+  const startPinch = () => {
+    const ids = [...pts.keys()].slice(0, 2), a = pts.get(ids[0]), b = pts.get(ids[1]);
+    pinch = { ids, dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+    mode = 'pinch';
+  };
   el.addEventListener('contextmenu', (e) => e.preventDefault());
   el.addEventListener('pointerdown', (e) => {
-    mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? 'pan' : 'rot';
-    lx = e.clientX; ly = e.clientY; el.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { el.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
+    if (pts.size >= 2) startPinch();
+    else mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? 'pan' : 'rot';
   });
   el.addEventListener('pointermove', (e) => {
-    if (!mode) return;
-    const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
-    if (mode === 'rot') cam.rotate(dx, dy); else cam.pan(dx, dy, el.clientHeight);
+    const p = pts.get(e.pointerId);
+    if (!p || !mode) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    p.x = e.clientX; p.y = e.clientY;
+    if (mode === 'pinch') {
+      if (!pinch.ids.includes(e.pointerId)) return;   // a third finger is tracked but ignored
+      const a = pts.get(pinch.ids[0]), b = pts.get(pinch.ids[1]);
+      const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      cam.zoomBy(pinch.dist / dist);                        // fingers apart = closer
+      cam.pan(mx - pinch.mx, my - pinch.my, el.clientHeight);
+      pinch.dist = dist; pinch.mx = mx; pinch.my = my;
+    } else if (mode === 'rot') cam.rotate(dx, dy);
+    else cam.pan(dx, dy, el.clientHeight);
     onChange();
   });
-  const end = (e) => { mode = null; try { el.releasePointerCapture(e.pointerId); } catch (_) { /* not captured */ } };
+  const end = (e) => {
+    if (!pts.delete(e.pointerId)) return;
+    try { el.releasePointerCapture(e.pointerId); } catch (_) { /* not captured */ }
+    if (pts.size >= 2) startPinch();
+    else if (pts.size === 1) { mode = 'rot'; pinch = null; }   // the remaining finger orbits from where it is now
+    else { mode = null; pinch = null; }
+  };
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
   el.addEventListener('wheel', (e) => { e.preventDefault(); cam.zoom(e.deltaY); onChange(); }, { passive: false });
   el.addEventListener('dblclick', () => { onReset(); });
+  // older iOS Safari: keep its own pinch gesture from zooming the page over the canvas
+  el.addEventListener('gesturestart', (e) => e.preventDefault());
+  return { pointers: () => pts.size };
 }

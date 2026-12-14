@@ -34,7 +34,7 @@ body { display: flex; }
 .row select { flex: 1; min-width: 0; text-overflow: ellipsis; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 2px; }
 .row input[type=color] { width: 44px; height: 20px; border: 1px solid var(--line); background: none; padding: 0; }
 input.num { width: 64px; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 1px 3px; font: 11px ui-monospace, Consolas, monospace; }
-input.num.wide { flex: 1; width: auto; }
+input.num.wide { flex: 1; width: auto; min-width: 0; }
 .btns { display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0; }
 button { background: #2a2e35; color: var(--text); border: 1px solid #363a42; border-radius: 3px; padding: 3px 8px; cursor: pointer; font: inherit; }
 button:hover:not(:disabled) { background: #343943; }
@@ -108,3 +108,57 @@ button.primary:hover:not(:disabled) { background: #275f98; }
 .stack-card .row .lbl { width: 140px; }
 .stack-card input[type=number] { flex: 1; min-width: 0; background: #24272c; color: var(--text); border: 1px solid var(--line); padding: 2px 4px; }
 .stack-card .hint { margin: 8px 0; }
+.help-card { max-height: calc(100dvh - 48px); }
+
+/* ---------------------------------------------------------------- touch screens: bigger hit areas */
+@media (pointer: coarse) {
+  :root { font-size: 14px; }
+  .row { min-height: 38px; gap: 8px; }
+  .row .lbl { width: 116px; }
+  .row input[type=range] { height: 30px; }
+  .row input[type=checkbox] { width: 22px; height: 22px; margin: 0; }
+  .row input[type=color] { width: 56px; height: 30px; }
+  /* 16px keeps iOS from zooming the page when a field gets focus */
+  .row select, input.num, .stack-card input[type=number] { font-size: 16px; min-height: 32px; }
+  input.num { width: 76px; }
+  button { padding: 7px 12px; min-height: 36px; }
+  .btns { gap: 6px; margin: 6px 0; }
+  .sec-head { padding: 12px 12px; }
+  .sec .sec .sec-head { padding: 10px 2px; }
+  .reg { padding: 9px 8px; gap: 10px; }
+  .reg .eye { width: 22px; font-size: 16px; }
+  .reg .sw { width: 16px; height: 16px; }
+  .hint { font-size: 12.5px; }
+  .helpbtn { width: 34px; height: 34px; line-height: 32px; font-size: 16px; min-height: 0; }
+  .help-close { width: 36px; height: 36px; min-height: 0; }
+  .help-body button.copy { min-height: 0; padding: 3px 9px; }
+  .help-body { font-size: 14px; }
+  #gallery .gallery .btns button { flex: 1 1 calc(33.33% - 6px); min-height: 46px; font-size: 15px; }
+}
+
+/* ---------------------------------------------------------------- narrow portrait screens (phones)
+   The view sits on top, full width at 5:4 (capped so some options always stay visible), pinned while
+   the options panel below scrolls on its own. The page itself never scrolls. */
+@media (max-width: 760px) and (orientation: portrait) {
+  html, body { height: 100vh; height: 100dvh; }
+  body { flex-direction: column; }
+  #stage { order: -1; flex: none; width: 100%; height: auto; aspect-ratio: 5 / 4; max-height: 58vh; max-height: 58svh; }
+  #panel { width: 100%; flex: 1 1 auto; min-height: 0; height: auto; border-right: 0; border-top: 1px solid var(--line);
+    overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+    display: flex; flex-direction: column; padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+  #panel > * { flex: none; }
+  #gallery { order: -1; }
+  #gallery .gallery .btns button { flex: 1 1 calc(33.33% - 6px); min-height: 46px; font-size: 15px; }
+  .row .lbl { width: 38%; max-width: 140px; }
+  .help-card { width: calc(100vw - 16px); max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
+  .help-body { padding: 4px 14px 16px; }
+  .stack-card { padding: 12px; }
+  .stack-card .row .lbl { width: 50%; }
+  #status { font-size: 10px; left: 6px; bottom: 4px; max-width: calc(100% - 12px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* landscape phones: keep the side-by-side layout, with a narrower panel */
+@media (max-height: 500px) and (orientation: landscape) {
+  #panel { width: min(300px, 42vw); }
+  .help-card { max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
+}

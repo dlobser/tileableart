@@ -1,6 +1,11 @@
 {
  "presets": [
   {
+   "name": "Impressionist",
+   "file": "presets/impressionist.json",
+   "hint": "Soft, painterly particle brain with warm and cool point lights, seen close up (the default look)"
+  },
+  {
    "name": "Sculpted",
    "file": "presets/sculpted.json",
    "hint": "Solid lit surfaces: cortex, cerebellum, brainstem and deep nuclei as a carved model"

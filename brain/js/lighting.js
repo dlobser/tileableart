@@ -177,12 +177,13 @@ void main() {
 const GIZMO_FS = /* glsl */`#version 300 es
 precision highp float;
 in vec3 vC;
+uniform float uA;   // overall opacity (the markers fade out when the page is idle)
 out vec4 o;
 void main() {
   float r = length(gl_PointCoord * 2.0 - 1.0);
   if (r > 1.0) discard;
   vec3 c = r > 0.72 ? vec3(0.0) : (r > 0.56 ? vec3(1.0) : vC);
-  o = vec4(c, 1.0);
+  o = vec4(c, uA);
 }
 `;
 
@@ -386,7 +387,10 @@ export class Lighting {
     return { w, h, px };
   }
 
-  drawGizmos(view, proj, g, w, h) {
+  // light markers over the displayed image (default framebuffer only, so never in captures);
+  // alpha < 1 blends them over the image, 0 draws nothing
+  drawGizmos(view, proj, g, w, h, alpha = 1) {
+    if (!(alpha > 0)) return;
     const gl = this.gl, P = this.pGizmo, u = P.u, s = this.vol.spacing;
     const pts = new Float32Array(MAX_LIGHTS * 4), cols = new Float32Array(MAX_LIGHTS * 3);
     g.lights.slice(0, MAX_LIGHTS).forEach((l, i) => {
@@ -396,8 +400,10 @@ export class Lighting {
     });
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
-    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    if (alpha < 1) { gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); } else gl.disable(gl.BLEND);
     gl.useProgram(P.p);
+    gl.uniform1f(u.uA, Math.min(1, alpha));
     gl.uniformMatrix4fv(u.uView, false, view);
     gl.uniformMatrix4fv(u.uProj, false, proj);
     gl.uniform4fv(u.uP, pts);
@@ -405,6 +411,7 @@ export class Lighting {
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.POINTS, 0, MAX_LIGHTS);
     gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
   }
 }
 

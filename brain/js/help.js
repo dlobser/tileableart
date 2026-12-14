@@ -14,7 +14,8 @@ exported as OBJ meshes.</p>
 
 <h3>Controls</h3>
 <ul>
-<li><b>Drag</b> to orbit, <b>right-drag</b> or <b>Shift-drag</b> to pan, <b>wheel</b> to zoom, <b>double-click</b> to reset the camera.</li>
+<li><b>Drag</b> to orbit, <b>right-drag</b> or <b>Shift-drag</b> to pan, <b>wheel</b> to zoom, <b>double-click</b> to reset the camera.
+On a touch screen: one finger orbits, <b>pinch</b> with two fingers to zoom, drag two fingers to pan.</li>
 <li><b>Regions</b>: click a row to edit it, Ctrl / Shift-click to edit several at once, the eye toggles visibility.</li>
 <li><b>Region properties</b> set particles or surfaces; <b>Lighting</b> adds point lights with shadows;
 <b>Capture · export</b> renders PNGs, orbit sequences and OBJ files. Settings are remembered in this browser;

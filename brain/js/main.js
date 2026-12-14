@@ -26,6 +26,10 @@ const statusEl = document.getElementById('status');
 const msgEl = document.getElementById('msg');
 
 const stored = loadStored();
+// Default look for a first visit (nothing stored) and for "Reset all" on the built-in dataset it was made for
+const DEFAULT_PRESET_FILE = 'presets/impressionist.json';
+// phone-sized touch device: lighter GPU load (see deviceGlobal and resizeIfNeeded)
+const IS_PHONE = window.matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) <= 600;
 const app = {
   renderer: null,
   cam: new OrbitCamera(mergeCamera(stored.camera)),
@@ -44,8 +48,31 @@ const app = {
   capture: null,
   savePicker: true,       // use showSaveFilePicker when available (tests set false: no native dialogs)
   storedDatasets: stored.datasets || {},
+  isPhone: IS_PHONE,
+  pendingDefault: null,   // first visit: the default preset, applied when its dataset is selected
 };
 window.app = app; // handy for debugging from the console
+
+// A preset's global settings adapted to this device. Progressive looks (many preview passes) draw fewer
+// particles per pass on a phone: brightness is density-normalised, so this adds only noise, which the
+// passes average away. Looks drawn in a few passes are left alone (fewer particles would change them).
+function deviceGlobal(g) {
+  const out = { ...g };
+  if (IS_PHONE && (out.previewPasses || 0) >= 8 && out.countMul > 0) out.countMul *= 0.4;
+  return out;
+}
+async function fetchDefaultPreset() {
+  try {
+    const r = await fetch(DEFAULT_PRESET_FILE);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const p = await r.json();
+    return p && p.global ? p : null;
+  } catch (e) { console.warn('Default preset not loaded:', e.message); return null; }
+}
+// the default look's settings: GPU cooldown off (a short one on phones, which run hot)
+function defaultLook(p) {
+  return { ...p, global: deviceGlobal({ ...p.global, cooldown: IS_PHONE ? 5 : 0 }) };
+}
 
 function showMsg(html) { msgEl.innerHTML = html ? `<div>${html}</div>` : ''; msgEl.style.display = html ? 'flex' : 'none'; }
 const fmtN = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
@@ -157,6 +184,15 @@ async function selectDataset(name) {
     const sr = (app.storedDatasets[name] || {}).regions || {};
     app.rs = {};
     for (const r of vol.regions) app.rs[r.name] = mergeRegion(regionDefaults(r, vol.regions), sr[r.name]);
+    // first visit: the default look, only on the dataset it was made for (other datasets keep the built-in defaults)
+    const pd = app.pendingDefault;
+    if (pd && pd.dataset === name) {
+      app.pendingDefault = null;
+      const p = defaultLook(pd);
+      app.global = mergeGlobal(p.global);
+      app.cam.set(mergeCamera(p.camera));
+      for (const r of vol.regions) app.rs[r.name] = mergeRegion(app.rs[r.name], (p.regions || {})[r.name]);
+    }
     app.selected = new Set(vol.regions.filter((r) => r.count).slice(0, 1).map((r) => r.name));
     for (const r of vol.regions) if (r.name.toLowerCase() === 'cortex' && r.count) app.selected = new Set([r.name]);
     showMsg('');
@@ -204,7 +240,7 @@ function sceneFor(aspect) {
 }
 
 function resizeIfNeeded() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, IS_PHONE ? 1.5 : 2);
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), hh = Math.max(1, Math.round(canvas.clientHeight * dpr));
   if (canvas.width !== w || canvas.height !== hh || !app.targets) {
     canvas.width = w; canvas.height = hh;
@@ -258,7 +294,9 @@ function frame(now) {
     updateLighting(sc.global);
     app.drawn = app.renderer.renderPass(T, app.pass, sc);
     app.renderer.display(T, null, { exposure: app.global.exposure, background: app.global.background, transparent: false });
-    if (app.global.lightOn) app.renderer.lighting.drawGizmos(sc.view, sc.proj, sc.global, T.w, T.h);
+    const ga = gizmoAlpha(now);
+    if (app.global.lightOn) app.renderer.lighting.drawGizmos(sc.view, sc.proj, sc.global, T.w, T.h, ga);
+    app.shownGizmoAlpha = app.global.lightOn ? ga : 0;
     app.pass++;
     if (!interacting) gpuWorked();
     if (app.lastFrameT) {
@@ -268,6 +306,15 @@ function frame(now) {
     app.lastFrameT = now;
   } else {
     app.lastFrameT = 0;
+    // no pass this frame: if the light markers' opacity changed (idle fade / input), re-composite the
+    // accumulated image (read only, the accumulation is untouched) and draw the markers over it
+    const ga = app.global.lightOn ? gizmoAlpha(now) : 0;
+    if (ga !== app.shownGizmoAlpha && app.pass > 0 && app.targets) {
+      const T = app.targets, sc = sceneFor(T.w / T.h), g = viewGlobal();
+      app.renderer.display(T, null, { exposure: app.global.exposure, background: app.global.background, transparent: false });
+      if (ga > 0) app.renderer.lighting.drawGizmos(sc.view, sc.proj, g, T.w, T.h, ga);
+      app.shownGizmoAlpha = ga;
+    }
   }
   const busy = app.surf.busyNames();
   refreshMeshInfo();
@@ -288,6 +335,22 @@ function updateLighting(g = app.global, rs = app.rs) {
     lightUI.info.textContent = `Light map ${st.dims.join('×')} · rebuilt in ${ms.toFixed(1)} ms (CPU submit)`;
   }
 }
+
+// Light markers fade out when the page is idle: fully visible for GIZMO_IDLE ms after the last pointer
+// movement / press / touch / wheel anywhere on the page, then fade to nothing over GIZMO_FADE ms. Any input
+// shows them again at once; they stay visible while a light is dragged.
+const GIZMO_IDLE = 2000, GIZMO_FADE = 1000;
+app.lastInput = performance.now();
+app.shownGizmoAlpha = 1;
+function gizmoAlpha(now = performance.now()) {
+  if (app.lightDragging && app.lightDragging()) return 1;
+  const t = now - app.lastInput - GIZMO_IDLE;
+  return t <= 0 ? 1 : t >= GIZMO_FADE ? 0 : 1 - t / GIZMO_FADE;
+}
+app.gizmoAlpha = gizmoAlpha;
+const noteInput = () => { app.lastInput = performance.now(); };
+for (const t of ['pointermove', 'pointerdown', 'pointerup', 'wheel', 'touchstart', 'touchmove'])
+  window.addEventListener(t, noteInput, { capture: true, passive: true });
 
 // screen position (CSS px) of a world point, or null if behind the camera
 function toScreen(pw) {
@@ -890,7 +953,8 @@ async function initUI() {
 
   // preset gallery: presets/index.json lists ready-made looks shipped with the site
   const galSec = section(panel, 'Gallery');
-  const galBox = h('div', {});
+  galSec.parentElement.id = 'gallery';   // shown first in the panel on narrow screens (style.css)
+  const galBox = h('div', { class: 'gallery' });
   const galHint = h('div', { class: 'hint' }, 'Loading…');
   galSec.append(galBox, galHint);
   fetch('presets/index.json').then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))).then((idx) => {
@@ -901,7 +965,7 @@ async function initUI() {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const p = await r.json();
         // a look, not a machine setting: keep this browser's GPU cooldown
-        p.global = { ...p.global, cooldown: app.global.cooldown };
+        p.global = deviceGlobal({ ...p.global, cooldown: app.global.cooldown });
         applyPreset(p);
         galHint.textContent = it.name + (it.hint ? ' · ' + it.hint : '');
       } catch (e) { galHint.textContent = 'Could not load ' + it.name + ': ' + e.message; }
@@ -1141,10 +1205,13 @@ async function initUI() {
         if (p) applyPreset(p);
       } catch (e) { alert('Could not read preset: ' + e.message); }
     }],
-    ['Reset all', () => {
+    ['Reset all', async () => {
       if (!confirm('Reset all settings to defaults?')) return;
       clearStored(); app.storedDatasets = {};
-      applyPreset({ global: DEFAULT_GLOBAL, camera: DEFAULT_CAMERA, regions: {} }, true);
+      // the built-in dataset goes back to the default look; any other dataset to the built-in defaults
+      const p = app.dsName && app.dsName !== USER_DATASET ? await fetchDefaultPreset() : null;
+      if (p && p.dataset === app.dsName) applyPreset(defaultLook(p), true);
+      else applyPreset({ global: DEFAULT_GLOBAL, camera: DEFAULT_CAMERA, regions: {} }, true);
     }],
   ]);
   prUI.label = h('div', { class: 'hint' });
@@ -1198,14 +1265,22 @@ async function boot() {
   attachPivotDrag();
   attachOrbit(canvas, app.cam, markDirty, resetCamera);
   app.interactUntil = 0;
-  canvas.addEventListener('pointerdown', () => { app.dragging = true; });
-  window.addEventListener('pointerup', () => { if (app.dragging) { app.dragging = false; app.interactUntil = performance.now() + 120; } });
+  // "dragging" while any pointer that went down on the canvas (orbit, pan, pinch) is still down
+  const down = new Set();
+  canvas.addEventListener('pointerdown', (e) => { down.add(e.pointerId); app.dragging = true; });
+  const up = (e) => {
+    if (!down.delete(e.pointerId) || down.size) return;
+    app.dragging = false; app.interactUntil = performance.now() + 120;
+  };
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', up);
   canvas.addEventListener('wheel', () => { app.interactUntil = performance.now() + 250; }, { passive: true });
   new ResizeObserver(() => { app.dirty = true; }).observe(canvas);
   if (!app.datasets.length) {
     showMsg('No baked datasets found.<br>Load your own scan (left panel), or run <code>python tools/make_phantom.py</code> or bake a scan into <code>data/&lt;name&gt;/</code> and list it in <code>data/index.json</code>.');
     return;
   }
+  if (!stored.global) app.pendingDefault = await fetchDefaultPreset();   // first visit
   const want = app.datasets.find((d) => d.name === stored.lastDataset) ? stored.lastDataset
     : (app.datasets.find((d) => d.name !== 'phantom') || app.datasets[0]).name;
   app.frameStarted = true;
