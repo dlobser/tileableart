@@ -888,6 +888,27 @@ async function initUI() {
   app.saveBakedDataset = () => userScan.saveBaked();
   app.scanProcessor = userScan.processor;   // tests: cancel(), debugIso
 
+  // preset gallery: presets/index.json lists ready-made looks shipped with the site
+  const galSec = section(panel, 'Gallery');
+  const galBox = h('div', {});
+  const galHint = h('div', { class: 'hint' }, 'Loading…');
+  galSec.append(galBox, galHint);
+  fetch('presets/index.json').then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))).then((idx) => {
+    const list = (idx && idx.presets) || [];
+    buttons(galBox, list.map((it) => [it.name, async () => {
+      try {
+        const r = await fetch(it.file);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const p = await r.json();
+        // a look, not a machine setting: keep this browser's GPU cooldown
+        p.global = { ...p.global, cooldown: app.global.cooldown };
+        applyPreset(p);
+        galHint.textContent = it.name + (it.hint ? ' · ' + it.hint : '');
+      } catch (e) { galHint.textContent = 'Could not load ' + it.name + ': ' + e.message; }
+    }, it.hint]));
+    galHint.textContent = list.length ? 'Ready-made looks. Clicking one replaces the current settings and camera (made for the head regions).' : 'No presets found.';
+  }).catch(() => { galSec.style.display = 'none'; });
+
   // regions
   const rSec = section(panel, 'Regions');
   buttons(rSec, [

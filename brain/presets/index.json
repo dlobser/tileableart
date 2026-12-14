@@ -1,0 +1,29 @@
+{
+ "presets": [
+  {
+   "name": "Sculpted",
+   "file": "presets/sculpted.json",
+   "hint": "Solid lit surfaces: cortex, cerebellum, brainstem and deep nuclei as a carved model"
+  },
+  {
+   "name": "Cutaway",
+   "file": "presets/cutaway.json",
+   "hint": "Dense soft particles sliced open through the middle of the brain"
+  },
+  {
+   "name": "Velvet",
+   "file": "presets/velvet.json",
+   "hint": "Dense, soft particle brain with brushed cortex and a tight telephoto view"
+  },
+  {
+   "name": "Nebula",
+   "file": "presets/nebula.json",
+   "hint": "Translucent glowing cortex lit from inside, like a gas cloud"
+  },
+  {
+   "name": "Brushstrokes",
+   "file": "presets/brushstrokes.json",
+   "hint": "Few large stretched strokes following the tissue, rendered in one or two passes"
+  }
+ ]
+}
