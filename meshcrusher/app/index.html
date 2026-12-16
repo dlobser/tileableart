@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MeshCrusher</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="style.css">
+  <meta name="description" content="MeshCrusher: draw outlines, puff them into lumpy 3D models, paint them, download them. Runs in your browser.">
+  <script>window.MESHCRUSHER_STATIC = true;</script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "../vendor/three/three.module.min.js",
+        "three/addons/": "../vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header id="topbar">
+    <span class="brand">MeshCrusher</span>
+    <span class="tb-group">
+      <button id="btn-new" title="New empty document">New</button>
+      <button id="btn-open" title="Open a thing saved in this browser">Open</button>
+      <button id="btn-save" title="Save in this browser (Ctrl+S). Use ↓ JSON to keep a file.">Save</button>
+      <button id="btn-download-json" title="Download the Thing JSON">↓ JSON</button>
+      <button id="btn-upload-json" title="Load a Thing JSON file">↑ JSON</button>
+      <input id="file-json" type="file" accept=".json,application/json" hidden>
+    </span>
+    <span class="tb-group">
+      <button id="btn-undo" title="Undo (Ctrl+Z)">Undo</button>
+      <button id="btn-redo" title="Redo (Ctrl+Shift+Z / Ctrl+Y)">Redo</button>
+    </span>
+    <span class="tb-group">
+      <label>name <input id="thing-name" type="text" size="14"></label>
+      <label>seed <input id="thing-seed" type="number" class="num" step="1"></label>
+      <button id="btn-seed-dice" title="Random seed">dice</button>
+    </span>
+    <span class="tb-group">
+      <span class="segs">
+        <button id="mode-preview" class="seg on" title="Fast preview: raw inflated parts, instant">Preview</button>
+        <button id="mode-full" class="seg" title="Full build: merged isosurface + painted texture (runs in a worker)">Full</button>
+      </span>
+      <button id="btn-build" title="Run a full build now (B)">Build</button>
+      <label title="Bake the painted texture in full builds"><input id="opt-texture" type="checkbox" checked> tex</label>
+      <select id="opt-shading" title="Shading">
+        <option value="textured">textured</option>
+        <option value="vertex">vertex colour</option>
+        <option value="clay">clay</option>
+        <option value="ao">AO only</option>
+        <option value="vcolors">vertex colours only (export)</option>
+      </select>
+      <label title="Show ambient occlusion (vertex colours) and shadow catchers in full builds"><input id="opt-ao" type="checkbox" checked> AO</label>
+      <label title="Brush-stroke normal map (when the painter makes one). Hold L and drag in the viewport to move the light."><input id="opt-normal" type="checkbox" checked> normal</label>
+      <label title="Colour the viewport by group: fused groups solid, separate groups striped"><input id="opt-groups" type="checkbox"> groups</label>
+      <label><input id="opt-wire" type="checkbox"> wire</label>
+      <label title="Show every part's plane and outline"><input id="opt-planes" type="checkbox"> planes</label>
+      <label><input id="opt-grid" type="checkbox" checked> grid</label>
+      <label><input id="opt-turntable" type="checkbox"> turntable</label>
+    </span>
+    <span class="tb-group">
+      <span class="segs">
+        <button id="gz-select" class="seg" title="Select (Q): drag a box to select every part it touches (Shift adds, Ctrl/Alt removes), click picks, click empty clears. Camera: right-drag orbits, middle / Shift+right-drag pans, wheel zooms.">Select</button>
+        <button id="gz-translate" class="seg on" title="Move (W). Shift+drag on empty space box-selects.">Move</button>
+        <button id="gz-rotate" class="seg" title="Rotate (E)">Rot</button>
+        <button id="gz-scale" class="seg" title="Scale (R)">Scale</button>
+      </span>
+      <select id="opt-pivot" title="Pivot for rotating / scaling SEVERAL selected parts with the gizmo (one part always uses its own pivot; Centre pivot = C)">
+        <option value="center">pivot: selection centre</option>
+        <option value="average">pivot: average of parts</option>
+        <option value="own">pivot: each part's own</option>
+      </select>
+      <button id="btn-paint" title="Touch-up paint (P): paint by hand on the full build's texture">Paint</button>
+    </span>
+    <span class="tb-group right">
+      <button id="btn-export-unity" class="primary" title="Build, then write GLB + PNG + JSON to Assets/MeshCrusher/Exports/&lt;name&gt;/">Export to Unity</button>
+      <button id="btn-download-glb" title="Download .glb">↓ GLB</button>
+      <button id="btn-download-obj" title="Download .obj + .mtl + .png">↓ OBJ</button>
+    </span>
+  </header>
+
+  <main id="layout">
+    <aside id="left">
+      <section class="panel">
+        <h3>Parts</h3>
+        <div id="parts-panel"></div>
+      </section>
+      <section class="panel">
+        <h3>Planes</h3>
+        <div id="planes-panel"></div>
+      </section>
+      <section class="panel">
+        <h3>Library</h3>
+        <div id="library-panel"></div>
+      </section>
+      <details class="panel" id="build-notes">
+        <summary title="Warnings and info from the last build (click a note to select its part). Click to show / hide."><h3>Build notes <span id="build-notes-count" class="muted">(none)</span></h3></summary>
+        <div id="build-notes-list" class="notes-list"></div>
+      </details>
+    </aside>
+
+    <div id="split-left" class="vsplit" title="drag to resize the left panel (double-click to reset)"></div>
+
+    <section id="center">
+      <div id="viewport"></div>
+      <div id="splitter" title="drag to resize the sketch pad"></div>
+      <div id="sketch"></div>
+    </section>
+
+    <div id="split-right" class="vsplit" title="drag to resize the right panel (double-click to reset)"></div>
+
+    <aside id="right">
+      <div id="inspector"></div>
+    </aside>
+  </main>
+
+  <footer id="statusbar">
+    <span id="status-text" class="status-info">Loading…</span>
+    <span id="blend-hint" hidden><span>Blending only shows in Full build</span><button id="blend-hint-build" class="primary" title="Switch to Full build (B)">Build now</button><button id="blend-hint-x" title="Hide this hint until the next blending edit">×</button></span>
+    <button id="btn-clear-touchups" class="danger" hidden title="Remove every hand-painted touch-up (they are world-space and stay where they were painted when geometry changes)">clear touch-ups</button>
+    <span id="progress" hidden><span id="progress-label"></span><span class="bar"><span id="progress-fill"></span></span></span>
+    <span id="stats"></span>
+    <button id="log-toggle" title="Show the log">log <span id="log-count" style="display:none"></span></button>
+  </footer>
+  <div id="log"></div>
+
+  <dialog id="open-dialog">
+    <form method="dialog">
+      <h3>Open thing</h3>
+      <div id="open-list" class="open-list"></div>
+      <div class="row buttons"><button value="cancel">Close</button></div>
+    </form>
+  </dialog>
+
+  <noscript>MeshCrusher needs JavaScript (ES modules).</noscript>
+  <script type="module" src="main.js"></script>
+</body>
+</html>
