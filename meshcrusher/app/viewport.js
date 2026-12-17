@@ -725,6 +725,9 @@ export class Viewport {
       this.silCam.matrixAutoUpdate = false;
       this.silMats = new Map();
       this.silPool = [];
+      // a light from the viewer plus plenty of fill: enough shading to read the forms
+      this.silLight = new THREE.DirectionalLight(0xffffff, 2.4);
+      this.silScene.add(this.silLight, this.silLight.target, new THREE.AmbientLight(0xffffff, 1.3));
     }
     const r = this.silRenderer;
     if (r.domElement.width !== W || r.domElement.height !== H) r.setSize(W, H, false);
@@ -733,6 +736,7 @@ export class Viewport {
     cam.updateProjectionMatrix();
     cam.matrix.fromArray(frameMatrix);
     cam.updateMatrixWorld(true);
+    this.silLight.position.set(frameMatrix[8] + 0.35 * frameMatrix[0] + 0.5 * frameMatrix[4], frameMatrix[9] + 0.35 * frameMatrix[1] + 0.5 * frameMatrix[5], frameMatrix[10] + 0.35 * frameMatrix[2] + 0.5 * frameMatrix[6]);
     const missing = [];
     let n = 0;
     for (const it of items) {
@@ -741,7 +745,12 @@ export class Viewport {
       o.node.updateMatrixWorld(true);
       const color = it.color || '#888888';
       let mat = this.silMats.get(color);
-      if (!mat) { mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color), side: THREE.DoubleSide }); this.silMats.set(color, mat); }
+      if (!mat) {
+        // see-through shells: no depth test, so no part ever hides another; front faces only, so a
+        // part is not blended twice with its own far side
+        mat = new THREE.MeshLambertMaterial({ color: new THREE.Color(color), side: THREE.FrontSide, transparent: true, opacity: 0.42, depthTest: false, depthWrite: false });
+        this.silMats.set(color, mat);
+      }
       let m = this.silPool[n];
       if (!m) { m = new THREE.Mesh(undefined, mat); m.matrixAutoUpdate = false; m.frustumCulled = false; this.silPool[n] = m; this.silScene.add(m); }
       m.geometry = o.mesh.geometry;

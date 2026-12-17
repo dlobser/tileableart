@@ -39,7 +39,30 @@ export const PLANES = {
   front: { label: 'front XY', rotation: [0, 0, 0] },
   side: { label: 'side ZY', rotation: [0, 90, 0] },
   top: { label: 'top XZ', rotation: [-90, 0, 0] },
+  // free 3D: the plane faces a camera you turn (right-drag / Alt+drag in the pad); see freeFrame()
+  free: { label: 'free 3D', rotation: null },
 };
+// yaw / pitch a fixed plane corresponds to (so switching to "free 3D" starts from the same view)
+const PLANE_VIEW = { front: [0, 0], side: [90, 0], top: [0, -90] };
+const D2R = Math.PI / 180;
+
+/**
+ * Orientation of the free drawing plane: turntable yaw about world Y, then pitch about the
+ * plane's own X (R = Ry(yaw) · Rx(pitch)). -> { rotation: Euler XYZ degrees (what transforms store),
+ * x, y, n: the plane's right / up / normal (towards the viewer) in world space }.
+ */
+export function freeFrame(yaw, pitch) {
+  const cy = Math.cos(yaw * D2R), sy = Math.sin(yaw * D2R), cp = Math.cos(pitch * D2R), sp = Math.sin(pitch * D2R);
+  const r00 = cy, r01 = sy * sp, r02 = sy * cp, r11 = cp, r12 = -sp, r21 = cy * sp, r22 = cy * cp;
+  let rx, rz;
+  const ry = Math.asin(Math.max(-1, Math.min(1, r02)));
+  if (Math.abs(r02) < 0.9999999) { rx = Math.atan2(-r12, r22); rz = Math.atan2(-r01, r00); }
+  else { rx = Math.atan2(r21, r11); rz = 0; }
+  return {
+    rotation: [rx, ry, rz].map((a) => round(a / D2R, 3) + 0),
+    x: [cy, 0, -sy], y: [r01, r11, r21], n: [r02, r12, r22],
+  };
+}
 
 const PALETTE = ['#b08050', '#8a9a5b', '#c2a878', '#7d8ca3', '#a0522d', '#c9b79c', '#6b8e7f', '#b5651d', '#9c7c5c', '#d2b48c'];
 
@@ -53,6 +76,10 @@ export class SketchPad {
     this.target = 'new';         // draw target: 'replace' | 'new'
     this.plane = 'front';        // plane for new parts
     this.anchor = 'origin';      // 'origin' | 'selection'
+    this.free = { yaw: 0, pitch: 0, target: [0, 0, 0] }; // plane 'free': camera angles (degrees) and the point it turns about
+    this.depth = 0;              // new parts: how far the plane is pushed along its normal (m, + = towards you)
+    this._liveRef = false;       // while the free view is being turned: re-render the reference every frame
+    this._sec = null;            // cached cut lines { key, parts: [{ color, segs }] }
     this.symmetry = false;
     this.selPoint = null;        // primary (last clicked) selected point index
     this.selPts = new Set();     // selected point indices of the edited part's outline
@@ -95,9 +122,18 @@ export class SketchPad {
     };
     this.modeEdit = el('button', { class: 'seg on', text: 'Edit', title: 'Edit points: drag a point, click an edge to insert, drag on empty canvas to box-select (Shift adds, Ctrl/Alt removes, Ctrl+A all); 2+ selected points get a move / scale / rotate box. Del / right-click removes, double-click or S toggles sharp', onclick: () => this.setMode('edit') });
     this.modeDraw = el('button', { class: 'seg', text: 'Draw', title: 'Draw a closed freehand outline', onclick: () => this.setMode('draw') });
-    this.targetSel = sel({ new: 'new part', replace: 'replace outline' }, this.target, (v) => { this.target = v; this._fitFor = undefined; this.redraw(true); }, 'What a drawn stroke does');
-    this.planeSel = sel(Object.fromEntries(Object.entries(PLANES).map(([k, v]) => [k, v.label])), this.plane, (v) => { this.plane = v; this._fitFor = undefined; this.redraw(true); }, 'Plane for new parts');
-    this.anchorSel = sel({ origin: 'at origin', selection: 'on selection plane' }, this.anchor, (v) => { this.anchor = v; this._fitFor = undefined; this.redraw(true); }, 'Where new parts are placed');
+    this.targetSel = sel({ new: 'new part', replace: 'replace outline' }, this.target, (v) => { this.target = v; this._fitFor = undefined; this._syncDepthUi(); this._updateHint(); this.redraw(true); }, 'What a drawn stroke does');
+    this.planeSel = sel(Object.fromEntries(Object.entries(PLANES).map(([k, v]) => [k, v.label])), this.plane, (v) => this.setPlane(v), 'Plane for new parts. "free 3D": turn the view with right-drag (or Alt+drag) and draw on the plane facing you.');
+    this.depthR = el('input', { type: 'range', min: -1, max: 1, step: 0.005, value: 0, class: 'sk-depth', title: 'Depth of the drawing plane: how far it is pushed along its normal (towards you = +). The bright lines show where it cuts the existing parts. Shift+wheel in the pad also moves it.' });
+    this.depthN = el('input', { type: 'number', class: 'num', step: 1, value: 0, title: 'Plane depth in cm (any value)' });
+    this.depthN.addEventListener('keydown', (e) => e.stopPropagation());
+    this.depthR.addEventListener('input', () => this.setDepth(Number(this.depthR.value)));
+    this.depthN.addEventListener('change', () => this.setDepth((Number(this.depthN.value) || 0) / 100));
+    this.depthWrap = el('span', { class: 'sk-depthwrap' }, [
+      el('span', { class: 'sk-lab', text: 'depth', title: this.depthR.title }), this.depthR, this.depthN, el('span', { class: 'sk-lab', text: 'cm' }),
+      el('button', { text: '0', title: 'Plane depth back to 0', onclick: () => this.setDepth(0) }),
+    ]);
+    this.anchorSel = sel({ origin: 'at origin', selection: 'on selection plane' }, this.anchor, (v) => { this.anchor = this.plane === 'free' ? 'origin' : v; this.anchorSel.value = this.anchor; this._fitFor = undefined; this._syncDepthUi(); this._updateHint(); this.redraw(true); }, 'Where new parts are placed (a free 3D plane is always placed by its own view and depth)');
     this.symBox = el('input', { type: 'checkbox', onchange: (e) => { this.symmetry = e.target.checked; this.redraw(); } });
     this.smoothBox = el('input', { type: 'checkbox', checked: true, onchange: (e) => this._setSmooth(e.target.checked) });
     this.presetSel = sel({ rect: 'rect', roundedRect: 'rounded rect', ellipse: 'ellipse', blob: 'blob' }, 'roundedRect', () => {}, 'Shape preset');
@@ -105,7 +141,7 @@ export class SketchPad {
     const bar = el('div', { class: 'sk-bar' }, [
       el('span', { class: 'segs' }, [this.modeEdit, this.modeDraw]),
       el('label', { title: 'Draw target' }, ['→ ', this.targetSel]),
-      this.planeSel, this.anchorSel,
+      this.planeSel, this.anchorSel, this.depthWrap,
       el('label', { title: 'Mirror edits about the local Y axis' }, [this.symBox, ' sym']),
       el('label', { title: 'Smooth (Catmull-Rom) vs straight polygon' }, [this.smoothBox, ' smooth']),
       el('button', { text: 'Symmetrize', title: 'Rebuild the outline from its +X half', onclick: () => this.symmetrizeSelected() }),
@@ -181,6 +217,7 @@ export class SketchPad {
     this.modeDraw.classList.toggle('on', this.mode === 'draw');
     this.canvas.style.cursor = this.mode === 'draw' ? 'crosshair' : 'default';
     this._fitFor = undefined;
+    this._syncDepthUi();
     this._updateHint();
     // entering Edit shows the selected part in its own coordinates: frame it
     if (this.editing()) { this._fitFor = this.store.selectedId; this.fit(); }
@@ -189,7 +226,10 @@ export class SketchPad {
 
   _updateHint() {
     if (!this.hint) return;
-    const pan = 'pan: middle / right-drag or Space+drag · wheel zoom · F fit';
+    const free = this.freeActive();
+    const pan = free
+      ? 'turn the view: right-drag or Alt+drag (Shift 15°) · plane depth: Shift+wheel · pan: middle-drag or Space+drag · wheel zoom · F fit'
+      : (this.depthActive() ? 'plane depth: Shift+wheel · ' : '') + 'pan: middle / right-drag or Space+drag · wheel zoom · F fit';
     const ed = this.mode === 'edit' ? this.editing() : null;
     const bend = ed && this._deformShown(ed) ? 'bend axis (magenta): drag ◇ = pivot, ● = axis angle (Shift 15°) · ' : '';
     const t = this.mode === 'draw'
@@ -212,8 +252,58 @@ export class SketchPad {
 
   newPartTransform() {
     const sel = this.store.selected;
-    if (this.anchor === 'selection' && sel) return JSON.parse(JSON.stringify(sel.transform));
-    return { position: [0, 0, 0], rotation: PLANES[this.plane].rotation.slice(), scale: [1, 1, 1] };
+    if (this.anchor === 'selection' && sel && this.plane !== 'free') return JSON.parse(JSON.stringify(sel.transform));
+    const f = this.plane === 'free' ? freeFrame(this.free.yaw, this.free.pitch) : null;
+    const t = { position: f ? this.free.target.slice() : [0, 0, 0], rotation: f ? f.rotation : PLANES[this.plane].rotation.slice(), scale: [1, 1, 1] };
+    if (this.depth) {
+      const M = composeMatrix(t);
+      t.position = [0, 1, 2].map((k) => round(t.position[k] + M[8 + k] * this.depth, 5));
+    }
+    return t;
+  }
+
+  /** The pad shows the free 3D plane (drawing new parts on a plane you can turn). */
+  freeActive() { return this.plane === 'free' && this.mode === 'draw' && this.target === 'new'; }
+  /** The depth control applies (new parts on a fixed or free plane, not on the selection's plane). */
+  depthActive() { return this.mode === 'draw' && this.target === 'new' && !(this.anchor === 'selection' && this.plane !== 'free' && this.store.selected); }
+
+  setPlane(v) {
+    if (!PLANES[v]) return;
+    if (v === 'free' && this.plane !== 'free') {
+      // start from the view you were looking at; a free plane is never "on the selection's plane"
+      const [yaw, pitch] = PLANE_VIEW[this.plane] || [0, 0];
+      this.free = { yaw, pitch, target: [0, 0, 0] };
+      this.anchor = 'origin';
+      if (this.anchorSel) this.anchorSel.value = 'origin';
+    }
+    this.plane = v;
+    if (this.planeSel) this.planeSel.value = v;
+    this._fitFor = undefined;
+    this._syncDepthUi();
+    this._updateHint();
+    this.redraw(true);
+  }
+
+  /** Free 3D view angles in degrees (yaw about the world's up axis, pitch −90 = from above). */
+  setFreeView(yaw, pitch) {
+    this.free.yaw = round(((yaw % 360) + 540) % 360 - 180, 2);
+    this.free.pitch = round(clamp(pitch, -90, 90), 2);
+    this.redraw(true);
+  }
+
+  setDepth(d) {
+    this.depth = round(clamp(Number(d) || 0, -100, 100), 4);
+    this._syncDepthUi();
+    this.redraw(true);
+  }
+
+  _syncDepthUi() {
+    if (!this.depthR) return;
+    this.depthR.value = this.depth;
+    if (document.activeElement !== this.depthN) this.depthN.value = round(this.depth * 100, 1);
+    const on = this.depthActive();
+    this.depthWrap.style.opacity = on ? 1 : 0.4;
+    this.depthWrap.title = on ? '' : 'The plane depth is used when drawing new parts on a front / side / top / free plane';
   }
 
   editing() {
@@ -259,11 +349,17 @@ export class SketchPad {
     c.addEventListener('pointerdown', guard((e) => this._down(e), 'sketch'));
     c.addEventListener('pointermove', guard((e) => this._move(e), 'sketch'));
     c.addEventListener('pointerup', guard((e) => this._up(e), 'sketch'));
-    c.addEventListener('pointercancel', () => { this._endXform(); this.drag = null; this.stroke = null; this.redraw(); });
+    c.addEventListener('pointercancel', () => { this._endXform(); this.drag = null; this.stroke = null; this._liveRef = false; this.redraw(); });
     c.addEventListener('dblclick', guard((e) => this._dbl(e), 'sketch'));
     c.addEventListener('wheel', guard((e) => {
       e.preventDefault();
       const [px, py] = this._evtPos(e);
+      if (e.shiftKey && this.depthActive()) {
+        // Shift+wheel: push / pull the drawing plane (about 4 px of plane travel per notch at this zoom)
+        const dy = e.deltaY || e.deltaX;
+        this.setDepth(this.depth - Math.sign(dy) * Math.max(0.001, round(4 / this.view.scale, 3)));
+        return;
+      }
       const before = this.toLocal(px, py);
       const k = Math.exp(-e.deltaY * 0.0015);
       this.view.scale = clamp(this.view.scale * k, 10, 50000);
@@ -310,6 +406,20 @@ export class SketchPad {
     };
 
     if (e.button === 1 || (e.button === 0 && this.spaceHeld)) return pan();
+
+    if (this.freeActive() && (e.button === 2 || (e.button === 0 && e.altKey))) {
+      // turn the free view about the point in the middle of the pad: move the turning point there
+      // (keeping the plane where it is) so nothing jumps when the drag starts
+      const f = freeFrame(this.free.yaw, this.free.pitch);
+      const { cx, cy } = this.view;
+      this.free.target = [0, 1, 2].map((k) => round(this.free.target[k] + f.x[k] * cx + f.y[k] * cy, 5));
+      this.view.cx = 0; this.view.cy = 0;
+      this.drag = { type: 'orbit', sx: px, sy: py, yaw: this.free.yaw, pitch: this.free.pitch };
+      this._liveRef = true;
+      this.canvas.style.cursor = 'grabbing';
+      this.redraw(true);
+      return;
+    }
 
     if (this.mode === 'draw' && e.button === 0) {
       if (this.target === 'replace' && !this.store.selected) { log('Select a part first (or set the draw target to "new part")', 'warn'); return; }
@@ -425,7 +535,11 @@ export class SketchPad {
       else this._drawCursorInfo();
       return;
     }
-    if (d.type === 'pan') {
+    if (d.type === 'orbit') {
+      let yaw = d.yaw - (px - d.sx) * 0.4, pitch = d.pitch - (py - d.sy) * 0.4;
+      if (e.shiftKey) { yaw = Math.round(yaw / 15) * 15; pitch = Math.round(pitch / 15) * 15; }
+      this.setFreeView(yaw, pitch);
+    } else if (d.type === 'pan') {
       if (Math.hypot(px - d.sx, py - d.sy) > 3) d.moved = true;
       this.view.cx = d.cx - (px - d.sx) / this.view.scale;
       this.view.cy = d.cy + (py - d.sy) / this.view.scale;
@@ -475,6 +589,7 @@ export class SketchPad {
       if (this.selPts.has(d.index) && this.selPts.size >= 2) this.deleteSelectedPoints();
       else { this._setSel([d.index], d.index); this.deleteSelectedPoints(); }
     }
+    if (d && d.type === 'orbit') this._liveRef = false; // the next draw re-renders the reference at full sharpness
     if (d && (d.type === 'point' || d.type === 'deform')) this.store.endGesture();
     if (d && d.type === 'xform') {
       this._endXform();
@@ -1231,6 +1346,8 @@ export class SketchPad {
     ctx.fillRect(0, 0, w, h);
     this._drawGrid(ctx, w, h);
     this._drawReference(ctx, w, h, dpr);
+    this._drawSection(ctx);
+    if (this.freeActive()) this._drawTriad(ctx, w, h);
 
     let part = this.editing();
     if (part && this._live && this._live.id === part.id) part = { ...part, outline: { ...part.outline, points: this._live.points }, ...(this._live.deform ? { deform: this._live.deform } : {}) };
@@ -1275,7 +1392,7 @@ export class SketchPad {
     let txt;
     if (this.mode === 'draw') {
       txt = this.target === 'new'
-        ? `Draw: new part on ${this.anchor === 'selection' && sel ? 'selection plane' : PLANES[this.plane].label}`
+        ? `Draw: new part on ${this.plane === 'free' ? `free 3D · turn ${round(this.free.yaw, 0)}° tilt ${round(-this.free.pitch, 0)}°` : this.anchor === 'selection' && sel ? 'selection plane' : PLANES[this.plane].label}${this.depthActive() && this.depth ? ` · depth ${round(this.depth * 100, 1)} cm` : ''}`
         : sel ? `Draw: replace outline of ${sel.name}` : 'Draw: select a part first';
     } else {
       const more = this.store.selectedParts.length - 1;
@@ -1347,7 +1464,7 @@ export class SketchPad {
 
   /** Cheap content key (no geometry): frame, editing id, and per part transform / colour / data serial. */
   _refContentKey(layers) {
-    const stamp = [this.store.version, this.store.selectedIds.join(','), this.mode, this.target, this.plane, this.anchor];
+    const stamp = [this.store.version, this.store.selectedIds.join(','), this.mode, this.target, this.plane, this.anchor, this.depth, this.free.yaw, this.free.pitch, this.free.target.join(',')];
     const getData = this.hooks.getPreviewData || (() => null);
     let serialSum = 0;
     for (const p of this.store.thing.parts) { const d = getData(p.id); serialSum = (serialSum * 31 + (d ? dataSerial(d) : 0)) | 0; }
@@ -1365,8 +1482,11 @@ export class SketchPad {
     const layers = this._refLayers();
     if (!layers.plain.length && !layers.strong.length) return;
     const key = this._refContentKey(layers);
-    const ref = this._ref;
-    if (!ref || ref.key !== key) this._scheduleRefRaster(!ref ? 0 : 150);
+    let ref = this._ref;
+    if (this._liveRef && (!ref || ref.key !== key)) {
+      // the free view is being turned: render now, at half sharpness, so the shapes follow the drag
+      try { const r = this._rasterRef(layers, key, null, 768); if (r) { r.low = true; ref = this._ref = r; this._refSharp = null; } } catch (e) { reportError(e, 'sketch reference'); }
+    } else if (!ref || ref.key !== key || ref.low) this._scheduleRefRaster(!ref ? 0 : 150);
     if (ref) {
       const sharp = this._refSharp && this._refSharp.key === ref.key ? this._refSharp : null;
       if (!this._sharpWanted(w, h, dpr, ref)) this._scheduleSharpen();
@@ -1394,7 +1514,8 @@ export class SketchPad {
       ctx.drawImage(canvas, 0, 0);
       ctx.restore();
     };
-    for (const [layer, alpha] of [['plain', 0.22], ['strong', 0.5]]) {
+    // the rasters are already see-through (each part is drawn as a faint shaded shell, none hides another)
+    for (const [layer, alpha] of [['plain', 0.8], ['strong', 1]]) {
       if (!ref[layer]) continue;
       blit(ref, ref[layer], alpha, sharp ? sharp : null);
       if (sharp && sharp[layer]) blit(sharp, sharp[layer], alpha, null);
@@ -1418,7 +1539,7 @@ export class SketchPad {
       try {
         const layers = this._refLayers();
         const key = this._refContentKey(layers);
-        if (this._ref && this._ref.key === key) return;
+        if (this._ref && this._ref.key === key && !this._ref.low) return;
         this._ref = this._rasterRef(layers, key, null);
         this._refSharp = null;
         this.redraw();
@@ -1457,7 +1578,7 @@ export class SketchPad {
    * resolution (longest side ≤ 1536 px); opts {rect, res} = that local rect at res px / m.
    * Triangles are capped at ~150k across all parts by striding.
    */
-  _rasterRef(layers, key, opts) {
+  _rasterRef(layers, key, opts, maxSide = 1536) {
     const getData = this.hooks.getPreviewData || (() => null);
     const inv = invertAffine(composeMatrix(this.frameTransform()));
     const all = [...layers.plain.map((p) => [p, 'plain']), ...layers.strong.map((p) => [p, 'strong'])];
@@ -1485,7 +1606,7 @@ export class SketchPad {
     else {
       const m = Math.max(bx1 - bx0, by1 - by0) * 0.04 + 0.01;
       x0 = bx0 - m; x1 = bx1 + m; y0 = by0 - m; y1 = by1 + m;
-      res = 1536 / Math.max(x1 - x0, y1 - y0);
+      res = maxSide / Math.max(x1 - x0, y1 - y0);
     }
     res = Math.min(res, 4096 / Math.max(x1 - x0, y1 - y0));
     const W = Math.max(1, Math.ceil((x1 - x0) * res)), H = Math.max(1, Math.ceil((y1 - y0) * res));
@@ -1515,6 +1636,7 @@ export class SketchPad {
       }
       for (const { p, M, mesh, fillDone } of its) {
         oc.fillStyle = p.op === 'subtract' ? '#ff5544' : p.color || '#888';
+        oc.globalAlpha = 0.4; // see-through, like the GPU path
         const proj = (x, y, z, o) => {
           o[0] = (M[0] * x + M[4] * y + M[8] * z + M[12] - x0) * res;
           o[1] = (y1 - (M[1] * x + M[5] * y + M[9] * z + M[13])) * res;
@@ -1546,6 +1668,7 @@ export class SketchPad {
         if (layer === 'strong' && p.outline.points.length >= 3) {
           // the part's own outline (on its plane), projected: shows where it sits relative to this plane
           oc.save();
+          oc.globalAlpha = 1;
           oc.strokeStyle = '#ff9f1c';
           oc.lineWidth = 1.5 * lineScale;
           oc.setLineDash([5 * lineScale, 3 * lineScale]);
@@ -1559,6 +1682,97 @@ export class SketchPad {
       out[layer] = off;
     }
     return out;
+  }
+
+  // ---- cut lines -------------------------------------------------------------------------------
+  //
+  // Where the plane shown in the pad (local z = 0) slices the other parts' preview meshes: every
+  // triangle that straddles the plane contributes one segment. Recomputed only when the frame or
+  // the content changes (same key as the reference raster).
+
+  _sectionParts() {
+    const layers = this._refLayers();
+    const key = this._refContentKey(layers);
+    if (this._sec && this._sec.key === key) return this._sec.parts;
+    const getData = this.hooks.getPreviewData || (() => null);
+    const inv = invertAffine(composeMatrix(this.frameTransform()));
+    const parts = [];
+    for (const p of [...layers.plain, ...layers.strong]) {
+      const data = getData(p.id);
+      if (!data || !data.positions || !data.indices) continue;
+      const M = multiplyMatrices(inv, composeMatrix(p.transform));
+      const P = data.positions, I = data.indices, V = P.length / 3;
+      const L = new Float32Array(V * 3);
+      let zMin = Infinity, zMax = -Infinity;
+      for (let i = 0; i < V; i++) {
+        const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2];
+        L[i * 3] = M[0] * x + M[4] * y + M[8] * z + M[12];
+        L[i * 3 + 1] = M[1] * x + M[5] * y + M[9] * z + M[13];
+        const lz = L[i * 3 + 2] = M[2] * x + M[6] * y + M[10] * z + M[14];
+        if (lz < zMin) zMin = lz; if (lz > zMax) zMax = lz;
+      }
+      if (zMin > 0 || zMax < 0) continue; // the plane misses this part
+      const segs = [];
+      const q = [0, 0, 0, 0];
+      for (let t = 0; t + 2 < I.length; t += 3) {
+        const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+        const za = L[a + 2], zb = L[b + 2], zc = L[c + 2];
+        if ((za > 0 && zb > 0 && zc > 0) || (za < 0 && zb < 0 && zc < 0)) continue;
+        let n = 0;
+        const cut = (i, j, zi, zj) => {
+          if ((zi > 0) === (zj > 0) || n > 2) return;
+          const k = zi / (zi - zj);
+          q[n++] = L[i] + (L[j] - L[i]) * k; q[n++] = L[i + 1] + (L[j + 1] - L[i + 1]) * k;
+        };
+        cut(a, b, za, zb); cut(b, c, zb, zc); cut(c, a, zc, za);
+        if (n === 4) segs.push(q[0], q[1], q[2], q[3]);
+      }
+      if (segs.length) parts.push({ color: p.op === 'subtract' ? '#ff5544' : p.color || '#888888', segs: Float32Array.from(segs) });
+    }
+    this._sec = { key, parts };
+    return parts;
+  }
+
+  _drawSection(ctx) {
+    let parts;
+    try { parts = this._sectionParts(); } catch (e) { reportError(e, 'sketch cut lines'); return; }
+    if (!parts.length) return;
+    const S = this.view.scale, { w, h } = this._sz || this._size();
+    const ox = w / 2 - this.view.cx * S, oy = h / 2 + this.view.cy * S;
+    ctx.save();
+    ctx.lineCap = 'round';
+    // a dark under-stroke, then the part's colour lightened: readable on any silhouette
+    for (const pass of [0, 1]) {
+      for (const { color, segs } of parts) {
+        ctx.strokeStyle = pass ? lighten(color, 0.6) : 'rgba(0,0,0,0.75)';
+        ctx.lineWidth = pass ? 1.6 : 3.4;
+        ctx.beginPath();
+        for (let i = 0; i < segs.length; i += 4) { ctx.moveTo(ox + segs[i] * S, oy - segs[i + 1] * S); ctx.lineTo(ox + segs[i + 2] * S, oy - segs[i + 3] * S); }
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  /** Free 3D: which way the world's axes point in this view (X red, Y green = up, Z blue). */
+  _drawTriad(ctx, w, h) {
+    const f = freeFrame(this.free.yaw, this.free.pitch);
+    const cx = w - 34, cy = h - 34, len = 22;
+    const axes = [['X', '#e05a5a', 0], ['Y', '#5ac85a', 1], ['Z', '#5a8cf0', 2]]
+      .map(([name, color, k]) => ({ name, color, x: f.x[k], y: f.y[k], z: f.n[k] }))
+      .sort((a, b) => a.z - b.z); // far first
+    ctx.save();
+    ctx.fillStyle = 'rgba(23,25,28,0.7)';
+    ctx.beginPath(); ctx.arc(cx, cy, 30, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.lineWidth = 2;
+    for (const a of axes) {
+      ctx.globalAlpha = a.z < -0.05 ? 0.55 : 1;
+      ctx.strokeStyle = ctx.fillStyle = a.color;
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + a.x * len, cy - a.y * len); ctx.stroke();
+      ctx.fillText(a.name, cx + a.x * (len + 6) - 3, cy - a.y * (len + 6) + 3);
+    }
+    ctx.restore();
   }
 
   /** Transform box around 2+ selected points (rotated with the points while a rotate drag runs). */
@@ -1699,6 +1913,14 @@ let serialN = 0;
 function dataSerial(obj) {
   if (!serials.has(obj)) serials.set(obj, ++serialN);
   return serials.get(obj);
+}
+
+/** '#rrggbb' mixed towards white by t (0..1). */
+function lighten(hex, t) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  const n = m ? parseInt(m[1], 16) : 0x888888;
+  const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => Math.round(v + (255 - v) * t));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
 }
 
 function hexA(hex, a) {

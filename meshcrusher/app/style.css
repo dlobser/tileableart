@@ -227,6 +227,9 @@ details.section > summary .sum-count { font-weight: 400; }
 .note.link { cursor: pointer; }
 .note.link:hover { background: #262a30; }
 .sk-bar2 { gap: 3px 5px; }
+.sk-depthwrap { display: inline-flex; align-items: center; gap: 4px; }
+.sk-depthwrap input[type=range] { width: 80px; }
+.sk-depthwrap .num { width: 52px; }
 .sk-bar2 input[type=range] { flex: 0 1 70px; min-width: 40px; }
 .sk-lab { color: var(--muted); font-size: 11px; }
 .sk-val { min-width: 38px; font-size: 11px; font-variant-numeric: tabular-nums; }
