@@ -76,6 +76,7 @@
       <button id="btn-export-unity" class="primary" title="Build, then write GLB + PNG + JSON to Assets/MeshCrusher/Exports/&lt;name&gt;/">Export to Unity</button>
       <button id="btn-download-glb" title="Download .glb">↓ GLB</button>
       <button id="btn-download-obj" title="Download .obj + .mtl + .png">↓ OBJ</button>
+      <button id="btn-help" title="Help: how everything works, shortcuts and credits (? or F1)">Help</button>
     </span>
   </header>
 
@@ -129,6 +130,122 @@
       <h3>Open thing</h3>
       <div id="open-list" class="open-list"></div>
       <div class="row buttons"><button value="cancel">Close</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="help-dialog">
+    <form method="dialog">
+      <div class="help-head"><h2>MeshCrusher — help</h2><button value="close" title="Close (Esc)">Close</button></div>
+      <div class="help-body">
+        <p class="help-lead">Draw a flat outline, and it puffs up into a soft 3D shape. Place several of these in space, melt them together, paint them, and export a model.</p>
+
+        <details open><summary>Quick start</summary>
+          <ol>
+            <li>In the <b>Library</b> (left), pick something and press <b>gen</b> to get a ready-made thing to take apart. Or start empty.</li>
+            <li>In the <b>sketch pad</b> (bottom), switch to <b>Draw</b> and draw a closed outline. It becomes a new part.</li>
+            <li>Move, rotate and scale the part in the 3D view with the gizmo (<kbd>W</kbd> <kbd>E</kbd> <kbd>R</kbd>).</li>
+            <li>Press <kbd>B</kbd> for a <b>Full</b> build: parts melt together and get painted.</li>
+            <li>Download the result with <b>↓ GLB</b> or <b>↓ OBJ</b>.</li>
+          </ol>
+        </details>
+
+        <details><summary>How a shape is made</summary>
+          <ul>
+            <li>A <b>part</b> is an outline on a flat plane placed somewhere in 3D.</li>
+            <li><b>Inflate</b> puffs the outline up: thick where the shape is wide, thin where it is narrow. This is the Teddy method (see Credits).</li>
+            <li>Parts in the same <b>group</b> can be <b>fused</b> into one skin, with a soft fillet where they meet. A part can also <b>subtract</b>, carving a hole out of its group.</li>
+            <li><b>Preview</b> shows the raw parts instantly. <b>Full</b> runs the fusing, painting and shading; it takes a few seconds.</li>
+          </ul>
+        </details>
+
+        <details><summary>3D view</summary>
+          <ul>
+            <li><b>Camera:</b> right-drag orbits, middle-drag or Shift+right-drag pans, wheel zooms, <kbd>F</kbd> frames the selection.</li>
+            <li><b>Select:</b> click a part; <kbd>Q</kbd> then drag a box to select several (Shift adds, Ctrl/Alt removes). <kbd>Esc</kbd> clears.</li>
+            <li><b>Gizmo:</b> <kbd>W</kbd> move, <kbd>E</kbd> rotate, <kbd>R</kbd> scale. Hold <kbd>Ctrl</kbd> to snap.</li>
+            <li><b>Pivot:</b> the dropdown chooses what several parts turn about; <kbd>C</kbd> centres a part's pivot.</li>
+            <li><b>Top bar ticks:</b> wire, planes (every part's outline), grid, groups (colour by group), turntable.</li>
+            <li>Hold <kbd>L</kbd> and drag to move the light.</li>
+          </ul>
+        </details>
+
+        <details><summary>Sketch pad</summary>
+          <ul>
+            <li><b>Draw:</b> draw a closed freehand outline. The target next to it chooses between a <b>new part</b> and replacing the selected part's outline on its own plane.</li>
+            <li><b>Plane:</b> front, side, top, or <b>free 3D</b>. In free 3D, right-drag or Alt+drag turns the view (Shift snaps to 15°) and you draw on the plane facing you.</li>
+            <li><b>Depth:</b> the slider pushes the drawing plane towards or away from you; Shift+wheel does the same. Bright lines show where the plane cuts the existing parts.</li>
+            <li><b>Edit:</b> drag a point; click an edge to add one; Del or right-click removes; double-click or <kbd>S</kbd> makes a point sharp. Drag on empty space to box-select points; two or more selected points get a move / scale / rotate box.</li>
+            <li><b>sym</b> mirrors your edits; <b>smooth</b> switches between a curve and straight edges; <b>Preset</b> drops in a ready shape.</li>
+            <li><b>Spacing and simplify:</b> how many points a drawn line keeps. The setting sticks for new lines. <b>+pts</b> adds points, <b>relax</b> evens them out.</li>
+            <li><b>new colour:</b> ticked, every new part gets the swatch colour; unticked, colours cycle.</li>
+            <li>Other parts show as faint see-through shells so nothing is hidden. Middle-drag or Space+drag pans, wheel zooms, <b>Fit</b> re-frames.</li>
+          </ul>
+        </details>
+
+        <details><summary>Part settings (right panel)</summary>
+          <ul>
+            <li><b>Grouping &amp; blending:</b> which group the part belongs to, whether it fuses, and its own blend (fillet) size. The box under the slider explains what the part is currently doing. Blending only shows in a Full build.</li>
+            <li><b>Outline:</b> resample, smooth and simplify the curve.</li>
+            <li><b>Inflate:</b> how thick the part is and how it is rounded.</li>
+            <li><b>Bend / twist / flare:</b> curve the flat shape in the third direction. Each has its own pivot (x, y, z) and orientation.</li>
+            <li><b>Transform:</b> exact position, rotation and scale.</li>
+          </ul>
+        </details>
+
+        <details><summary>Painting and shading</summary>
+          <ul>
+            <li><b>Paint</b> (Thing settings): brush strokes are laid over the surface automatically. Stroke width and length each have a min and max so they vary.</li>
+            <li><b>Paint rules</b> change colour and stroke by part, height or direction. <b>Presets</b> save a whole look; a few are built in.</li>
+            <li><b>Touch-up paint</b> (<kbd>P</kbd>): paint by hand on a Full build. <kbd>[</kbd> and <kbd>]</kbd> change brush size.</li>
+            <li><b>Ambient occlusion</b> darkens creases and contact areas, and can be baked into vertex colours.</li>
+            <li><b>Planes</b> (left panel) are helpers: they darken nearby surfaces like a floor would, or export as a soft contact shadow. They are never exported as geometry.</li>
+            <li><b>normal</b> adds brush-stroke relief when the painter makes it.</li>
+          </ul>
+        </details>
+
+        <details><summary>Library</summary>
+          <ul>
+            <li>Procedural generators for furniture, kitchen and farm items, doors, windows, plants and more. Each takes a <b>seed</b>: the same seed always gives the same thing.</li>
+            <li><b>dice + gen</b> rolls a new seed. <b>link</b> copies a web address that opens that exact thing.</li>
+            <li>Whatever is generated is made of ordinary parts, so you can edit all of it.</li>
+          </ul>
+        </details>
+
+        <details><summary>Saving and exporting</summary>
+          <ul>
+            <li>Your work is autosaved in this browser. <b>Save</b> / <b>Open</b> keep named things; <b>↓ JSON</b> / <b>↑ JSON</b> move a thing as a file.</li>
+            <li><b>↓ GLB</b> and <b>↓ OBJ</b> download the model with its texture.</li>
+            <li><b>Output</b> (right panel) sets levels of detail (LODs) and vertex-colour baking.</li>
+            <li>Run from the project folder, <b>Export to Unity</b> writes the model, textures and an LOD prefab into the Unity project. On the website the same button downloads everything.</li>
+          </ul>
+        </details>
+
+        <details><summary>Keyboard</summary>
+          <table class="help-keys">
+            <tr><td><kbd>Q</kbd> <kbd>W</kbd> <kbd>E</kbd> <kbd>R</kbd></td><td>select, move, rotate, scale</td></tr>
+            <tr><td><kbd>F</kbd></td><td>frame the selection</td></tr>
+            <tr><td><kbd>C</kbd></td><td>centre the pivot</td></tr>
+            <tr><td><kbd>M</kbd></td><td>mirrored copy across X</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>duplicate</td></tr>
+            <tr><td><kbd>Del</kbd></td><td>delete the selection</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>select all parts (or all points, over the pad)</td></tr>
+            <tr><td><kbd>B</kbd></td><td>full build</td></tr>
+            <tr><td><kbd>P</kbd>, <kbd>[</kbd> <kbd>]</kbd></td><td>touch-up paint, brush size</td></tr>
+            <tr><td><kbd>L</kbd> + drag</td><td>move the light</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>undo / redo</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>save</td></tr>
+            <tr><td><kbd>?</kbd> or <kbd>F1</kbd></td><td>this help</td></tr>
+          </table>
+        </details>
+
+        <details open><summary>Credits</summary>
+          <p>The inflation at the heart of MeshCrusher comes from <b>Teddy</b>, the sketch-based modelling tool by <b>Takeo Igarashi</b>, Satoshi Matsuoka and Hidehiko Tanaka: <i>“Teddy: A Sketching Interface for 3D Freeform Design”</i>, SIGGRAPH 1999.<br>
+          <a href="https://www-ui.is.s.u-tokyo.ac.jp/~takeo/research/teddy/teddy.htm" target="_blank" rel="noopener">The original Teddy page</a></p>
+          <p>MeshCrusher is an independent reimplementation written from the paper; it contains none of the original Teddy code. <a href="https://github.com/mattatz/unity-teddy" target="_blank" rel="noopener">mattatz/unity-teddy</a> (MIT licence) was consulted as a reference. The 3D view uses <a href="https://threejs.org/" target="_blank" rel="noopener">three.js</a> (MIT licence).</p>
+          <p>Made by David Lobser, with LLM help writing the code. The models are drawn by hand or generated by the tool.</p>
+          <p>MeshCrusher is licensed <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>: use, share and adapt it freely, with credit to “MeshCrusher by David Lobser”. Models you make with it are yours and need no credit.</p>
+        </details>
+      </div>
     </form>
   </dialog>
 

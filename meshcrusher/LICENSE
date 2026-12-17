@@ -1,0 +1,27 @@
+MeshCrusher
+Copyright (c) 2026 David Lobser
+
+This work is licensed under the Creative Commons Attribution 4.0 International
+License (CC BY 4.0).
+
+You are free to:
+  - Share: copy and redistribute the material in any medium or format.
+  - Adapt: remix, transform, and build upon the material for any purpose,
+    even commercially.
+
+Under the following terms:
+  - Attribution: you must give appropriate credit, provide a link to the
+    license, and indicate if changes were made. Credit "MeshCrusher by David
+    Lobser" with a link to https://tileableart.com/meshcrusher/ is enough.
+
+The above is a summary. The full legal text of the license, which governs, is at:
+  https://creativecommons.org/licenses/by/4.0/legalcode
+
+Models, textures and other files you make WITH MeshCrusher are yours. They are
+not covered by this license and need no credit.
+
+Third-party parts keep their own licenses:
+  - three.js (vendor/three/ in the hosted copy): MIT, see its LICENSE file.
+  - The Teddy inflation was written from the paper by Igarashi, Matsuoka and
+    Tanaka (SIGGRAPH 1999); mattatz/unity-teddy (MIT) was consulted. See
+    src/teddy/THIRD_PARTY.md.

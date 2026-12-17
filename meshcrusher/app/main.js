@@ -1103,10 +1103,24 @@ on('#btn-download-obj', 'click', async () => { const r = await currentFullResult
   window.addEventListener('resize', apply);
 })();
 
+// ---- help ------------------------------------------------------------------------------------
+
+function toggleHelp() {
+  const d = $('#help-dialog');
+  if (!d) return;
+  if (d.open) d.close(); else d.showModal();
+}
+on('#btn-help', 'click', toggleHelp);
+// click on the dimmed backdrop closes it
+$('#help-dialog')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+
 // ---- keyboard --------------------------------------------------------------------------------
 
 window.addEventListener('keydown', guard((e) => {
+  if (e.key === 'F1') { e.preventDefault(); toggleHelp(); return; }
   if (isTyping(e)) return;
+  if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); toggleHelp(); return; }
+  if ($('#help-dialog')?.open) return; // shortcuts are off while help is up
   const k = e.key;
   const ctrl = e.ctrlKey || e.metaKey;
   if (ctrl && (k === 'z' || k === 'Z')) { e.preventDefault(); if (e.shiftKey) store.redo(); else store.undo(); return; }
