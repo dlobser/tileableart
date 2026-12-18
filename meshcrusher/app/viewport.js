@@ -10,7 +10,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { log, reportError, round, clamp, isTyping } from './util.js';
-import { groupColor, analyzeGroups } from './blendInfo.js';
+import { groupColor, analyzeGroups, fuseOf } from './blendInfo.js';
 import { hasDeform, makeDeformer, deformExtent, effectiveDeform } from './deformEdit.js';
 
 const D2R = Math.PI / 180;
@@ -1056,7 +1056,7 @@ export class Viewport {
     for (const [id, o] of this.partObjs) {
       if (!o.mesh || !o.part) continue;
       const m = o.mesh.material;
-      const gi = ginfo && ginfo.get(o.part.group || 'main');
+      const gi = ginfo && ginfo.get(fuseOf(o.part, this.store.thing));
       if (gi) m.color.set(gi.color);
       else if (shading === 'clay' || shading === 'ao') m.color.set(0xc9c4bc);
       else m.color.set(o.part.color || '#888888');

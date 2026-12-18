@@ -46,8 +46,8 @@ export class PaintTool {
         el('button', { text: 'Undo stroke', title: 'Remove the last touch-up stroke', onclick: () => this.hooks.undoStroke && this.hooks.undoStroke() }),
         el('button', { class: 'danger', text: 'Clear all', title: 'Remove every touch-up', onclick: () => this.hooks.clearAll && this.hooks.clearAll() }),
       ]),
-      el('div', { class: 'hint pt-hint', text: 'Left-drag on the model paints · left-drag off the model orbits · right-drag pans · wheel zooms · [ ] radius' }),
     ]);
+    this.panel.title = 'Left-drag on the model paints · left-drag off the model orbits · right-drag pans · wheel zooms · [ ] radius';
     container.append(this.panel);
     this._sync();
   }

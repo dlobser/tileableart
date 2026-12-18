@@ -21,18 +21,19 @@
 // Rules apply in order: a value v blended by rule i becomes v + (rule value - v) * weight_i.
 //
 // Option classes (how each paint key is blended):
-//   per stroke  (resolved once per stroke at its seed point; numeric keys lerp, strokeDirection switches
-//                when weight > a per-stroke dithered threshold around 0.5):
+//   per stroke  (resolved once per stroke at its seed point; numeric keys lerp, the enums strokeDirection and
+//                brush switch when weight > a per-stroke dithered threshold around 0.5):
 //                STROKE_KEYS below. Density-type keys (strokeDensity, underpainting, dabs) and size keys
-//                (strokeLength, strokeWidth) are honoured by accept / reject of candidate seeds, so the
-//                number of paint layers per area follows the local settings.
+//                (strokeLength, strokeWidth, and the two variations, which change the mean stroke size) are
+//                honoured by accept / reject of candidate seeds, so the number of paint layers per area follows
+//                the local settings.
 //   per texel   TEXEL_KEYS below (lerped per texel from the interpolated driver value).
 //   tint        pulls the base colour toward `tint` by weight * tintAmount in pigment-mixing space BEFORE
 //               strokes pick up colour (per vertex for pickup, per point for stroke starts, per texel for
 //               the local colour / underlayer), so strokes drag the tinted colour around naturally.
 
 import { fbm3 } from '../core/rng.js';
-import { smoothstep } from './paintStroke.js';
+import { smoothstep, BRUSH_SHAPES, MAX_BRUSH_ANGLE } from './paintStroke.js';
 
 export const PAINT_RULE_DRIVERS = Object.freeze(['curvature', 'normalUp', 'normalFront', 'normalSide', 'ao', 'height', 'noise']);
 
@@ -40,10 +41,67 @@ export const DEFAULT_PAINT_RULE = Object.freeze({
   id: 'r1', name: 'rule', enabled: true, driver: 'curvature', min: 0.3, max: 0.9, paint: Object.freeze({}), tint: null, tintAmount: 0.5,
 });
 
-export const STROKE_KEYS = Object.freeze(['strokeLength', 'strokeWidth', 'strokeCurve', 'strokeDirection', 'strokeTaper', 'dryBrush',
-  'strokeDensity', 'strokeContrast', 'underpainting', 'hueJitter', 'valueJitter', 'satJitter', 'bleed', 'pickup', 'flow', 'dabs']);
-export const TEXEL_KEYS = Object.freeze(['cavity', 'grime', 'topLight', 'missed', 'speckle', 'impasto', 'saturation', 'undercoat', 'normalStrength']);
-const DENSITY_KEYS = ['strokeDensity', 'underpainting', 'dabs', 'strokeLength', 'strokeWidth'];
+export const STROKE_KEYS = Object.freeze(['strokeLength', 'strokeLengthVariation', 'strokeWidth', 'strokeWidthVariation', 'brush', 'brushRoundness',
+  'brushAngle', 'strokeCurve', 'strokeDirection', 'strokeTaper', 'dryBrush', 'strokeDensity', 'strokeContrast', 'underpainting', 'hueJitter',
+  'valueJitter', 'satJitter', 'bleed', 'pickup', 'smear', 'flow', 'dabs']);
+export const TEXEL_KEYS = Object.freeze(['cavity', 'grime', 'topLight', 'missed', 'speckle', 'saturation', 'undercoat', 'normalStrength', 'normalSoftness']);
+const DENSITY_KEYS = ['strokeDensity', 'underpainting', 'dabs', 'strokeLength', 'strokeWidth', 'strokeLengthVariation', 'strokeWidthVariation'];
+/** option keys whose value is one of a list of names (switched, not blended) */
+const ENUM_KEYS = { brush: BRUSH_SHAPES };
+const UNIT_KEYS = ['strokeCurve', 'strokeTaper', 'dryBrush', 'underpainting', 'bleed', 'smear', 'strokeLengthVariation', 'strokeWidthVariation',
+  'brushRoundness', 'normalSoftness'];
+
+// ---------------------------------------------------------------- stroke size variation
+
+/**
+ * Stroke size variation v (0..1) -> [min, max] random multiplier of the base stroke length / width.
+ *   v <= 0.5: [1 - v/2, 1 + v/2]   (symmetric about 1: the mean stroke size, and so the coverage, is unchanged;
+ *                                     v 0.5 = [0.75, 1.25], v 0.3 = [0.85, 1.15], the old default min / max)
+ *   v > 0.5:  widens geometrically to [0.25, 3] at v = 1   (min 0.75 * (1/3)^t, max 1.25 * 2.4^t, t = 2v - 1)
+ * The stroke count divides by the actual mean multiplier, so wide ranges keep the coverage too.
+ */
+export function variationRange(v) {
+  v = Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0;
+  if (v <= 0.5) return [1 - v / 2, 1 + v / 2];
+  const t = (v - 0.5) / 0.5;
+  return [0.75 * Math.pow(1 / 3, t), 1.25 * Math.pow(2.4, t)];
+}
+
+/** Nearest variation (0..1, 2 decimals) to a legacy [min, max] multiplier pair (least squares in log space). */
+export function variationFromRange(min, max) {
+  const lo = Number.isFinite(min) && min > 0 ? min : 1, hi = Number.isFinite(max) && max > 0 ? max : 1;
+  let best = 0, bd = Infinity;
+  for (let i = 0; i <= 100; i++) {
+    const [a, b] = variationRange(i / 100);
+    const d = Math.log(a / lo) ** 2 + Math.log(b / hi) ** 2;
+    if (d < bd - 1e-12) { bd = d; best = i / 100; }
+  }
+  return best;
+}
+
+/** legacy per-stroke size range keys -> the variation key they became, with the old defaults */
+export const LEGACY_RANGE_KEYS = Object.freeze({
+  strokeLengthVariation: { min: 'strokeLengthMin', max: 'strokeLengthMax', dmin: 0.75, dmax: 1.25 },
+  strokeWidthVariation: { min: 'strokeWidthMin', max: 'strokeWidthMax', dmin: 0.85, dmax: 1.15 },
+});
+
+/**
+ * A paint options object with the legacy strokeLengthMin/Max, strokeWidthMin/Max keys replaced by the nearest
+ * strokeLengthVariation / strokeWidthVariation (an explicit variation wins). Returns the same object when
+ * there is nothing to convert.
+ */
+export function migrateRangeKeys(p) {
+  if (!p || typeof p !== 'object') return p;
+  let q = p;
+  for (const [vk, L] of Object.entries(LEGACY_RANGE_KEYS)) {
+    if (!(L.min in p) && !(L.max in p)) continue;
+    if (q === p) q = { ...p };
+    const num = (k, d) => (fin(p[k]) ? Number(p[k]) : d);
+    if (!fin(p[vk])) q[vk] = variationFromRange(num(L.min, L.dmin), num(L.max, L.dmax));
+    delete q[L.min]; delete q[L.max];
+  }
+  return q;
+}
 
 /** Ready-made rule sets the editor can offer (each is an array of rules to put in settings.paintRules). */
 export const PAINT_RULE_EXAMPLES = Object.freeze({
@@ -69,13 +127,65 @@ export const PAINT_RULE_EXAMPLES = Object.freeze({
   ],
   'patchy repaint': [
     { id: 'patchy', name: 'patchy repaint', enabled: true, driver: 'noise', min: 0.55, max: 0.65,
-      paint: { strokeDirection: 'horizontal', strokeCurve: 0.1, impasto: 0.9 },
+      paint: { strokeDirection: 'horizontal', strokeCurve: 0.1 },
       tint: null, tintAmount: 0 },
   ],
 });
 
 const HEX = /^#?[0-9a-f]{3}([0-9a-f]{3})?$/i;
 const fin = (v) => v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v));
+
+/** What a rule (or a part's paint override) changes: { num, dir, brush, undercoat, tint, tintAmount }, or null for nothing. */
+function ruleEffect(r, strokeDirections) {
+  const num = {}, enums = {};
+  let dir = null, undercoat = null;
+  const p = migrateRangeKeys(r.paint && typeof r.paint === 'object' ? r.paint : {});
+  for (const k of [...STROKE_KEYS, ...TEXEL_KEYS]) {
+    const v = p[k];
+    if (v === undefined || v === null || v === '') continue;
+    if (k === 'strokeDirection') { if (strokeDirections.includes(v)) dir = v; continue; }
+    if (ENUM_KEYS[k]) { if (ENUM_KEYS[k].includes(v)) enums[k] = v; continue; }
+    if (k === 'undercoat') { if (typeof v === 'string' && HEX.test(v)) undercoat = v; continue; }
+    if (!Number.isFinite(Number(v))) continue;
+    if (k === 'brushAngle') { num[k] = Math.min(MAX_BRUSH_ANGLE, Math.max(-MAX_BRUSH_ANGLE, Number(v))); continue; }
+    let x = Math.max(0, Number(v));
+    if (k === 'strokeLength' || k === 'strokeWidth') { if (!(x > 0)) continue; }
+    if (UNIT_KEYS.includes(k)) x = Math.min(1, x);
+    if (k === 'normalStrength') x = Math.min(2, x);
+    num[k] = x;
+  }
+  const tint = typeof r.tint === 'string' && HEX.test(r.tint) ? r.tint : null;
+  const tintAmount = fin(r.tintAmount) ? Math.min(1, Math.max(0, Number(r.tintAmount))) : DEFAULT_PAINT_RULE.tintAmount;
+  const hasTint = !!tint && tintAmount > 0;
+  const brush = enums.brush || null;
+  if (!Object.keys(num).length && !dir && !brush && !undercoat && !hasTint) return null;
+  return { num, dir, brush, undercoat, tint: hasTint ? tint : null, tintAmount: hasTint ? tintAmount : 0 };
+}
+
+/**
+ * Per-part paint overrides: part.paintOverride = { enabled, paint: {...}, tint, tintAmount } (the same
+ * option keys as a rule). Each becomes a rule whose driver is "this part": 1 on the part's vertices,
+ * 0 elsewhere (see partField), so it blends over one triangle where fused parts meet.
+ * -> [{ driver: 'part', partIndex, min: 0, max: 1, num, dir, undercoat, tint, tintAmount }] in part order.
+ */
+export function normalizePartOverrides(thing, strokeDirections) {
+  const parts = thing && Array.isArray(thing.parts) ? thing.parts : [];
+  const out = [];
+  parts.forEach((p, partIndex) => {
+    const o = p && p.paintOverride;
+    if (!o || typeof o !== 'object' || o.enabled === false) return;
+    const e = ruleEffect(o, strokeDirections);
+    if (e) out.push({ driver: 'part', partIndex, min: 0, max: 1, ...e });
+  });
+  return out;
+}
+
+/** Driver field of a part override: 1 on vertices that came from part `partIndex`, 0 elsewhere. */
+export function partField(partOfVertex, partIndex) {
+  const f = new Float32Array(partOfVertex.length);
+  for (let i = 0; i < f.length; i++) if (partOfVertex[i] === partIndex) f[i] = 1;
+  return f;
+}
 
 /**
  * Validated, enabled rules -> [{ driver, di (driver index), min, max, num: {key: value}, dir: string|null,
@@ -91,26 +201,9 @@ export function normalizeRules(thing, strokeDirections) {
     if (di < 0) continue;
     const min = fin(r.min) ? Number(r.min) : DEFAULT_PAINT_RULE.min;
     const max = fin(r.max) ? Number(r.max) : DEFAULT_PAINT_RULE.max;
-    const num = {};
-    let dir = null, undercoat = null;
-    const p = r.paint && typeof r.paint === 'object' ? r.paint : {};
-    for (const k of [...STROKE_KEYS, ...TEXEL_KEYS]) {
-      const v = p[k];
-      if (v === undefined || v === null || v === '') continue;
-      if (k === 'strokeDirection') { if (strokeDirections.includes(v)) dir = v; continue; }
-      if (k === 'undercoat') { if (typeof v === 'string' && HEX.test(v)) undercoat = v; continue; }
-      if (!Number.isFinite(Number(v))) continue;
-      let x = Math.max(0, Number(v));
-      if (k === 'strokeLength' || k === 'strokeWidth') { if (!(x > 0)) continue; }
-      if (['strokeCurve', 'strokeTaper', 'dryBrush', 'underpainting', 'bleed'].includes(k)) x = Math.min(1, x);
-      if (k === 'normalStrength') x = Math.min(2, x);
-      num[k] = x;
-    }
-    const tint = typeof r.tint === 'string' && HEX.test(r.tint) ? r.tint : null;
-    const tintAmount = fin(r.tintAmount) ? Math.min(1, Math.max(0, Number(r.tintAmount))) : DEFAULT_PAINT_RULE.tintAmount;
-    const hasTint = !!tint && tintAmount > 0;
-    if (!Object.keys(num).length && !dir && !undercoat && !hasTint) continue;
-    out.push({ driver: r.driver, di, min, max, num, dir, undercoat, tint: hasTint ? tint : null, tintAmount: hasTint ? tintAmount : 0 });
+    const e = ruleEffect(r, strokeDirections);
+    if (!e) continue;
+    out.push({ driver: r.driver, di, min, max, ...e });
   }
   return out;
 }
@@ -125,11 +218,13 @@ export function ruleWeight(min, max, x) {
 export function ruleClasses(rules) {
   const has = (keys) => rules.some((r) => keys.some((k) => k in r.num));
   return {
-    stroke: rules.some((r) => r.dir) || has(STROKE_KEYS),
+    stroke: rules.some((r) => r.dir || r.brush) || has(STROKE_KEYS),
     density: has(DENSITY_KEYS),
     texel: rules.some((r) => r.undercoat) || has(TEXEL_KEYS),
     tint: rules.some((r) => r.tint),
     normal: has(['normalStrength']),
+    smear: rules.some((r) => r.num.smear > 0),
+    soft: rules.some((r) => r.num.normalSoftness > 0),
   };
 }
 

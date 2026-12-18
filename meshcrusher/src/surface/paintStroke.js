@@ -8,7 +8,8 @@
 //       direction is unfolded into the next face (rotation about the shared edge), so an unsteered
 //       walk is a discrete geodesic. Every `step` metres a sample is recorded and `steer` may turn
 //       the direction (guide field, meander, bend). Returns the end triangle (or -1).
-//   ribbon(...)                               alpha + value modulation of a brush stroke at a point
+//   ribbon(...)                               alpha + value modulation (+ relief) of a brush stroke at a point,
+//                                             for each brush tip shape in BRUSH_SHAPES
 //
 // Pure JS, no allocation in the hot paths beyond the output arrays.
 
@@ -104,7 +105,7 @@ const _b = [0, 0];
 /**
  * Walk over the surface. p: [x,y,z] on triangle t (mutated), d: [x,y,z] unit tangent (mutated).
  * steer(p, n, d, t, s, fn) (n = smooth normal, fn = face normals) may rotate d in the face plane (d stays
- * unit and in-plane; the tracer re-projects anyway). Samples go to out = { pts: [], nrm: [], s: [] }
+ * unit and in-plane; the tracer re-projects anyway). Samples go to out = { pts: [], nrm: [], s: [], tri?: [] }
  * (flat number arrays), including the starting point. Stops early when the walk leaves the mesh
  * (open boundary / degenerate face) or folds over a crease sharper than ~100 degrees.
  * -> end triangle, or -1 if the walk could not even start.
@@ -127,6 +128,7 @@ export function traceSurfacePath(SG, G, t, p, d, length, step, steer, out) {
     if (!(l > 1e-9) || nx * fn[tt * 3] + ny * fn[tt * 3 + 1] + nz * fn[tt * 3 + 2] < 0.2 * l) { nx = fn[tt * 3]; ny = fn[tt * 3 + 1]; nz = fn[tt * 3 + 2]; l = 1; }
     n[0] = nx / l; n[1] = ny / l; n[2] = nz / l;
     out.pts.push(p[0], p[1], p[2]); out.nrm.push(n[0], n[1], n[2]); out.s.push(s);
+    if (out.tri) out.tri.push(tt);
   };
   const toPlane = (tt) => {
     const fx = fn[tt * 3], fy = fn[tt * 3 + 1], fz = fn[tt * 3 + 2];
@@ -209,9 +211,9 @@ export function traceSurfacePath(SG, G, t, p, d, length, step, steer, out) {
 
 /**
  * Segment layout (SEGF floats each): p0 xyz, p1 xyz, n xyz (unit, average of the two samples),
- * s0, s1 (arc length at p0 / p1), stroke index, flags (1 = first segment, 2 = last), light (side . lightDir)
+ * s0, s1 (arc length at p0 / p1), stroke index, flags (1 = first segment, 2 = last)
  */
-export const SEGF = 14;
+export const SEGF = 13;
 
 /** hash-grid query helper shared by bake + touch-ups */
 export function bucketOf(grid, x, y, z) {
@@ -227,41 +229,49 @@ export function bucketOf(grid, x, y, z) {
  *  would be finer than ~1.5 texels (it would only alias in the normal map). */
 export const RIB = { vm: 1, h: 0, tpm: 1e9 };
 
+/** brush tip shapes (paint option `brush`; index = the `shape` argument of ribbon()) */
+export const BRUSH_SHAPES = Object.freeze(['flat', 'round', 'fan', 'bristle', 'blob']);
+/** brushRoundness at which a flat brush has exactly the original caps (the default) */
+export const ROUND0 = 0.35;
+/** largest |brushAngle| (degrees): beyond it the swept width of a turned flat tip goes to nothing */
+export const MAX_BRUSH_ANGLE = 75;
+
 /**
  * Brush-stroke coverage at a point described in stroke coordinates.
  *   across  signed lateral distance from the stroke spine (m)
  *   s       arc length along the stroke (m; < 0 before the start, > len after the end)
  *   len     stroke length (0 = round dab: then `across` is the radial distance)
  *   hw      nominal half width (m)
- *   brush   per-stroke parameters: seed, taper 0..1, dry 0..1, contrast, impasto, light (-1..1 side lit)
+ *   brush   per-stroke parameters: seed, taper 0..1, dry 0..1, contrast
+ *   shape   index into BRUSH_SHAPES (0 flat = the original footprint)
+ *   round   brushRoundness 0..1: 0 = square-cut ends, ROUND0 = the original blunt flat-brush caps,
+ *           1 = semicircular caps (a 'round' brush is biased towards 1)
+ *   angle   brushAngle in radians: the tip is turned by this angle from square-on to the stroke, so its
+ *           swept width shrinks by cos(angle) and both ends are cut on the slant (shear s by across * tan)
  * -> alpha 0..1 (before the stroke's own opacity); RIB.vm = value multiplier (bristle streaks,
- *    darker thick edges, impasto light side).
+ *    darker thick edges). Alpha, RIB.vm and RIB.h come from the same per-shape masks (gaps between
+ *    fan tracks / broken bristle coverage are gaps in all three), so the normal map matches the colour.
  */
-export function ribbon(across, s, len, hw, seed, taper, dry, contrast, impasto, light, wantH = false) {
+export function ribbon(across, s, len, hw, seed, taper, dry, contrast, wantH = false, shape = 0, round = ROUND0, angle = 0) {
   if (wantH) RIB.h = 0;
-  if (len <= 0) {
-    // round dab with bristle texture
-    const r = Math.abs(across) / hw;
-    if (r >= 1) return 0;
-    const st = n1(across / hw * 5.5, seed) * 0.6 + n1(s / hw * 5.5 + 7.3, seed ^ 0x5bd1) * 0.4;
-    RIB.vm = 1 + contrast * 0.18 * (st - 0.5) - contrast * 0.1 * smoothstep(0.7, 1, r);
-    const da = smoothstep(1, 0.8, r + (st - 0.5) * 0.15);
-    if (wantH) {
-      // a low mound with a slightly raised rim and a little bristle texture
-      const soft = Math.min(0.6, 1.8 / Math.max(1e-9, hw * RIB.tpm));
-      const cov = smoothstep(1, Math.min(0.8, 1 - soft), r + (st - 0.5) * 0.15);
-      const fade = smoothstep(1.2, 3, hw * RIB.tpm / 5.5);
-      RIB.h = cov * (0.55 * (1 - r * r) + 0.25 * Math.exp(-((r - 0.75) * (r - 0.75)) / 0.02) + 0.3 * contrast * fade * (st - 0.5));
-    }
-    return da;
+  if (len <= 0) return dab(across, s, hw, seed, contrast, wantH, shape);
+  if (angle !== 0) {
+    s -= across * Math.tan(angle);
+    hw *= Math.cos(angle);
   }
+  if (shape === 1) round += (1 - round) * 0.7;   // a round brush has round ends
   const tt = s / len;
   const tc = tt < 0 ? 0 : tt > 1 ? 1 : tt;
   // width profile: pressed-in, slightly swollen start; taper towards the lift-off; wobbly edges
   let w = hw * (1 + 0.12 * (1 - smoothstep(0, 0.16, tc))) * (1 - taper * 0.82 * smoothstep(0.4, 1.0, tc));
   w *= 1 + 0.1 * (n1(s / hw * 0.45, seed ^ 0x1234) - 0.5);
+  if (shape === 2) w *= 1 + 0.35 * smoothstep(0, 1, tc);                              // fan: bristles splay out
+  else if (shape === 4) w *= 1 + 0.35 * (n1(s / hw * 0.6 + 11.1, seed ^ 0xb10b) - 0.5);  // blob: bulging body
   const bx = across / w;
-  const ab = bx < 0 ? -bx : bx;
+  let ab = bx < 0 ? -bx : bx;
+  // lumpy (blob) / ragged (bristle) outline, different on each side of the stroke
+  if (shape === 4) ab *= 1 + 0.44 * (n1(s / hw * 1.3 + (bx < 0 ? 37.7 : 0), seed ^ 0x2b1d) - 0.5);
+  else if (shape === 3) ab *= 1 + 0.24 * (n1(s / hw * 5 + (bx < 0 ? 19.3 : 0), seed ^ 0x3c5a) - 0.5);
   if (ab >= 1) return 0;
   // bristle streaks: a function of the position across the brush only -> continuous along the stroke
   const streak = n1(bx * 5.5 + tc * 0.4, seed) * 0.6 + n1(bx * 14 + 3.1, seed ^ 0x5bd1) * 0.4;
@@ -270,14 +280,43 @@ export function ribbon(across, s, len, hw, seed, taper, dry, contrast, impasto, 
   if (s < 0) cap = (-s + (streak - 0.5) * hw * 0.3) / (hw * 0.45); // blunt, slightly ragged landing
   const tail = len - len * 0.12 * streak - hw * 0.2;
   if (s > tail) cap = (s - tail) / (hw * 0.5 + len * 0.06);
-  const e = cap > 0 ? Math.sqrt(ab * ab * (s < 0 ? (ab > 0.6 ? 1 : 0.4) : 0.3) + cap * cap) : ab;
+  let e = cap > 0 ? Math.sqrt(ab * ab * (s < 0 ? (ab > 0.6 ? 1 : 0.4) : 0.3) + cap * cap) : ab;
+  if (round !== ROUND0) {
+    if (round > ROUND0) {
+      // towards semicircular caps of radius w at both ends
+      const cr = s < 0 ? -s / w : s > len ? (s - len) / w : 0;
+      e += (Math.sqrt(ab * ab + cr * cr) - e) * ((round - ROUND0) / (1 - ROUND0));
+    } else {
+      // towards square-cut ends
+      const q = hw * 0.06;
+      const cs = s < 0 ? -s / q : s > len - q ? (s - len + q) / q : 0;
+      e += (Math.max(ab, cs) - e) * ((ROUND0 - round) / ROUND0);
+    }
+  }
   if (e >= 1) return 0;
-  let alpha = smoothstep(1, 0.78, e);
+  // per-shape masks (shared by alpha, value and relief)
+  let mask = 1, g = 0, fanN = 0;
+  if (shape === 2) {
+    // fan: separate bristle tracks with gaps; as many as fit at >= ~3.5 texels per track
+    fanN = Math.max(2, Math.min(6, Math.floor((2 * hw * Math.min(RIB.tpm, 1e6)) / 3.5)));
+    const u = (bx * 0.5 + 0.5) * fanN;
+    const k = Math.floor(u);
+    g = Math.abs(u - k - 0.5) * 2;                                  // 0 at a track's centre, 1 in the gap
+    const tw = 0.5 + 0.3 * h1(k + 7, seed ^ 0x0fa7);                 // each track its own width
+    mask = smoothstep(tw, tw - 0.22, g);
+  } else if (shape === 3) {
+    // dry bristle: coverage breaks up all along the stroke, not just at the tail
+    const bp = n1(bx * 9 + 1.7, seed ^ 0x99) * 0.6 + n1(s / (hw * 0.7) + bx * 4.1, seed ^ 0x4d) * 0.4;
+    mask = smoothstep(0.34, 0.52, bp);
+  }
+  const dryE = shape === 4 ? dry * 0.35 : shape === 3 ? Math.min(1, dry * 1.25 + 0.15) : dry;
+  let alpha = shape === 1 ? smoothstep(1, 0.5, e) : shape === 4 ? smoothstep(1, 0.88, e) : smoothstep(1, 0.78, e);
   // paint is thinner between the bristle grooves
-  alpha *= 1 - 0.3 * contrast * smoothstep(0.45, 0.15, streak);
+  alpha *= 1 - (shape === 0 || shape === 3 ? 0.3 : shape === 2 ? 0.2 : 0.12) * contrast * smoothstep(0.45, 0.15, streak);
+  if (shape !== 0) alpha *= mask;
   // paint load runs out along the stroke: bristles skip, the layer beneath shows through
-  if (dry > 0) {
-    const empty = dry * smoothstep(0.15, 1.0, tc) * 1.05;
+  if (dryE > 0) {
+    const empty = dryE * smoothstep(0.15, 1.0, tc) * 1.05;
     if (empty > 0.01) {
       const bp = streak * 0.72 + 0.28 * n1(s / (hw * 1.6) + bx * 3.3, seed ^ 0x77);
       alpha *= smoothstep(empty - 0.12, empty + 0.06, bp);
@@ -288,12 +327,12 @@ export function ribbon(across, s, len, hw, seed, taper, dry, contrast, impasto, 
     // along the stroke, load fading towards the tail; coverage edge softened to >= ~1.8 texels
     const tpw = w * RIB.tpm;
     const soft = Math.min(0.6, 1.8 / Math.max(1e-9, tpw));
-    let cov = smoothstep(1, Math.min(0.78, 1 - soft), e);
+    let cov = smoothstep(1, Math.min(shape === 1 ? 0.5 : 0.78, 1 - soft), e);
     // bristle pattern with the detail finer than ~1.5 texels replaced by its mean (it would only alias)
     const f1 = smoothstep(1.2, 3, tpw / 5.5), f2 = smoothstep(1.2, 3, tpw / 14);
     const g1 = f1 * (n1(bx * 5.5 + tc * 0.4, seed) - 0.5), g2 = f2 > 0 ? f2 * (n1(bx * 14 + 3.1, seed ^ 0x5bd1) - 0.5) : 0;
-    if (dry > 0) {
-      const empty = dry * smoothstep(0.15, 1.0, tc) * 1.05;
+    if (dryE > 0) {
+      const empty = dryE * smoothstep(0.15, 1.0, tc) * 1.05;
       if (empty > 0.01) {
         const fd = smoothstep(1.2, 3, hw * 1.6 * RIB.tpm);
         const bp = (0.5 + g1 * 0.6 + g2 * 0.4) * 0.72 + 0.28 * (0.5 + fd * (n1(s / (hw * 1.6) + bx * 3.3, seed ^ 0x77) - 0.5));
@@ -301,14 +340,49 @@ export function ribbon(across, s, len, hw, seed, taper, dry, contrast, impasto, 
       }
     }
     const groove = 0.6 * g1 + 0.4 * g2;
-    const load = (1 - 0.5 * dry * smoothstep(0.1, 1, tc)) * (1 + 0.3 * (1 - smoothstep(0, 0.18, tc)));
+    const load = (1 - 0.5 * dryE * smoothstep(0.1, 1, tc)) * (1 + 0.3 * (1 - smoothstep(0, 0.18, tc)));
     const ridge = 0.5 * Math.exp(-((ab - 0.8) * (ab - 0.8)) / 0.02);
-    RIB.h = cov * load * Math.max(0, 0.55 + ridge + (0.8 + 0.8 * contrast) * groove);
+    if (shape === 0) RIB.h = cov * load * Math.max(0, 0.55 + ridge + (0.8 + 0.8 * contrast) * groove);
+    else if (shape === 1) RIB.h = cov * load * Math.max(0, 0.75 * (1 - ab * ab) + 0.4 * (0.8 + 0.8 * contrast) * groove);
+    else if (shape === 2) {
+      // each track a rounded ridge of its own; gaps at the base level (faded out when tracks get too thin)
+      const ff = smoothstep(2.5, 4.5, (2 * tpw) / fanN);
+      const tr = mask * (1 - g * g);
+      RIB.h = cov * load * Math.max(0, 0.3 + 0.75 * (tr * ff + 0.5 * (1 - ff)) + 0.6 * (0.8 + 0.8 * contrast) * groove);
+    } else if (shape === 3) {
+      const fm = smoothstep(1.2, 3, tpw / 9);
+      RIB.h = cov * load * (mask * fm + (1 - fm) * 0.6) * Math.max(0, 0.45 + 0.3 * ridge + (1.2 + 1.0 * contrast) * groove);
+    } else {
+      // blob: a thick, domed body with a pooled rim and soft lumps
+      const lump = n1(s / hw * 0.8 + bx * 1.3, seed ^ 0x6f1b) - 0.5;
+      RIB.h = cov * load * Math.max(0, 1.05 * Math.sqrt(Math.max(0, 1 - ab * ab)) + 0.45 * ridge + 0.5 * lump + 0.3 * contrast * groove);
+    }
   }
-  let vm = 1 + contrast * 0.36 * (streak - 0.5);
-  vm -= contrast * 0.2 * smoothstep(0.7, 1.0, ab);                      // thick darker ridges at the edges
-  vm += impasto * 0.1 * light * (bx > 0 ? 1 : -1) * smoothstep(0.45, 0.95, ab); // ridge catches the light on one side
+  const sAmp = shape === 1 ? 0.15 : shape === 3 ? 0.5 : shape === 4 ? 0.12 : 0.36;
+  let vm = 1 + contrast * sAmp * (streak - 0.5);
+  vm -= contrast * (shape === 1 ? 0.08 : shape === 4 ? 0.3 : 0.2) * smoothstep(0.7, 1.0, ab);   // thick darker ridges at the edges
   vm -= contrast * 0.05 * (1 - smoothstep(0, 0.12, tc));                  // loaded, slightly deeper start
+  if (shape === 2) vm -= contrast * 0.15 * smoothstep(0.3, 0.8, g);       // fan: darker track edges
   RIB.vm = vm;
   return alpha;
+}
+
+/** round dab (len 0) with bristle texture; shapes change its edge and texture */
+function dab(across, s, hw, seed, contrast, wantH, shape) {
+  const r = Math.abs(across) / hw;
+  if (r >= 1) return 0;
+  const st = n1(across / hw * 5.5, seed) * 0.6 + n1(s / hw * 5.5 + 7.3, seed ^ 0x5bd1) * 0.4;
+  const tex = shape === 3 ? 1.8 : shape === 1 || shape === 4 ? 0.5 : 1;
+  RIB.vm = 1 + contrast * 0.18 * tex * (st - 0.5) - contrast * (shape === 4 ? 0.2 : 0.1) * smoothstep(0.7, 1, r);
+  const edge = shape === 1 ? 0.55 : shape === 4 ? 0.9 : 0.8;
+  let da = smoothstep(1, edge, r + (st - 0.5) * 0.15);
+  if (wantH) {
+    // a low mound with a slightly raised rim and a little bristle texture
+    const soft = Math.min(0.6, 1.8 / Math.max(1e-9, hw * RIB.tpm));
+    const cov = smoothstep(1, Math.min(edge, 1 - soft), r + (st - 0.5) * 0.15);
+    const fade = smoothstep(1.2, 3, hw * RIB.tpm / 5.5);
+    const body = shape === 4 ? 0.95 * Math.sqrt(1 - r * r) : shape === 1 ? 0.7 * (1 - r * r) : 0.55 * (1 - r * r);
+    RIB.h = cov * (body + 0.25 * Math.exp(-((r - 0.75) * (r - 0.75)) / 0.02) + 0.3 * tex * contrast * fade * (st - 0.5));
+  }
+  return da;
 }

@@ -153,7 +153,8 @@
           <ul>
             <li>A <b>part</b> is an outline on a flat plane placed somewhere in 3D.</li>
             <li><b>Inflate</b> puffs the outline up: thick where the shape is wide, thin where it is narrow. This is the Teddy method (see Credits).</li>
-            <li>Parts in the same <b>group</b> can be <b>fused</b> into one skin, with a soft fillet where they meet. A part can also <b>subtract</b>, carving a hole out of its group.</li>
+            <li>Parts are <b>fused</b> into one skin, with a soft fillet where they meet. A part can also <b>subtract</b>, carving a hole out of that skin.</li>
+            <li>A <b>group</b> keeps parts together in the Parts list. Groups still fuse with each other unless you tick <b>isolate</b> on a group: an isolated group gets its own skin and comes out as its own mesh (use it for anything that must stay a separate object, like a door that swings).</li>
             <li><b>Preview</b> shows the raw parts instantly. <b>Full</b> runs the fusing, painting and shading; it takes a few seconds.</li>
           </ul>
         </details>
@@ -178,6 +179,7 @@
             <li><b>sym</b> mirrors your edits; <b>smooth</b> switches between a curve and straight edges; <b>Preset</b> drops in a ready shape.</li>
             <li><b>Spacing and simplify:</b> how many points a drawn line keeps. The setting sticks for new lines. <b>+pts</b> adds points, <b>relax</b> evens them out.</li>
             <li><b>new colour:</b> ticked, every new part gets the swatch colour; unticked, colours cycle.</li>
+            <li><b>Select:</b> click a part in the pad to select it (Shift or Ctrl adds or removes), in Draw or Edit mode.</li>
             <li>Other parts show as faint see-through shells so nothing is hidden. Middle-drag or Space+drag pans, wheel zooms, <b>Fit</b> re-frames.</li>
           </ul>
         </details>
@@ -189,13 +191,16 @@
             <li><b>Inflate:</b> how thick the part is and how it is rounded.</li>
             <li><b>Bend / twist / flare:</b> curve the flat shape in the third direction. Each has its own pivot (x, y, z) and orientation.</li>
             <li><b>Transform:</b> exact position, rotation and scale.</li>
+            <li><b>Paint override:</b> paint this part differently from the rest. Add only the settings you want to change (stroke length, dry brush, a tint and so on); everything else follows the Thing. Shows in a Full build.</li>
           </ul>
         </details>
 
         <details><summary>Painting and shading</summary>
           <ul>
-            <li><b>Paint</b> (Thing settings): brush strokes are laid over the surface automatically. Stroke width and length each have a min and max so they vary.</li>
-            <li><b>Paint rules</b> change colour and stroke by part, height or direction. <b>Presets</b> save a whole look; a few are built in.</li>
+            <li><b>Paint</b> (Thing settings): brush strokes are laid over the surface automatically. Stroke length and width are automatic until you untick <b>auto</b>; <b>length / width variation</b> say how different the strokes are (0 = all the same, 1 = very).</li>
+            <li><b>brush</b> picks the tip: flat, round, fan (gappy bristle tracks), bristle (dry and broken) or blob (thick, lumpy). <b>brush roundness</b> shapes the stroke ends, <b>brush angle</b> turns the tip like a chisel brush.</li>
+            <li><b>smear</b> makes the strokes wet: each one drags the paint under it along. <b>bleed</b> and <b>pickup</b> are subtler: they only change the colour a stroke starts with. <b>normal softness</b> blurs the brush relief.</li>
+            <li><b>Paint rules</b> change colour and stroke by part, height or direction; the line under each rule's range says where it applies. <b>Presets</b> save a whole look; a few are built in.</li>
             <li><b>Touch-up paint</b> (<kbd>P</kbd>): paint by hand on a Full build. <kbd>[</kbd> and <kbd>]</kbd> change brush size.</li>
             <li><b>Ambient occlusion</b> darkens creases and contact areas, and can be baked into vertex colours.</li>
             <li><b>Planes</b> (left panel) are helpers: they darken nearby surfaces like a floor would, or export as a soft contact shadow. They are never exported as geometry.</li>
@@ -234,6 +239,7 @@
             <tr><td><kbd>L</kbd> + drag</td><td>move the light</td></tr>
             <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>undo / redo</td></tr>
             <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>save</td></tr>
+            <tr><td><kbd>`</kbd> (the ~ key)</td><td>maximise the panel under the mouse; press again to restore</td></tr>
             <tr><td><kbd>?</kbd> or <kbd>F1</kbd></td><td>this help</td></tr>
           </table>
         </details>

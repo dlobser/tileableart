@@ -16,8 +16,8 @@ import { el, guard, round, setStatus } from './util.js';
 import { DEFAULT_SETTINGS, DEFAULT_INFLATE } from '../src/pipeline/defaults.js';
 import { getAoDefaults } from './store.js';
 import { MIXED, nextCtlId, slider, textInput, colorInput, selectInput, checkInput, vecInput, section, hintRow, fmtLen } from './controls.js';
-import { explainPart, analyzeGroups, groupOf } from './blendInfo.js';
-import { paintControl, paintKeys, presetBar, rulesEditor, normalizeDrivers, normalizeExamples } from './paintPanel.js';
+import { explainPart, analyzeGroups, groupOf, fuseOf } from './blendInfo.js';
+import { paintControl, paintKeys, presetBar, rulesEditor, normalizeDrivers, normalizeExamples, partOverrideEditor, overrideActive } from './paintPanel.js';
 import { CENTRE_PIVOT_TITLE } from './partsPanel.js';
 import { effectiveDeform, principalAngle, pivotToEnd, deformWarnings, DEFORM_RANGES, DEFORM_LIMITS } from './deformEdit.js';
 import { outlineCentre } from './pivot.js';
@@ -114,9 +114,19 @@ export class Inspector {
 
     if (parts.length) this._buildParts(c, add, parts, dummies);
     else if (dummies.length) this._buildDummies(c, add, dummies);
-    else c.append(el('div', { class: 'empty', text: 'Nothing selected. Click a part in the viewport or the list (Ctrl/Shift+click adds). Box-select: the Select tool (Q), or Shift+drag on empty space.' }));
+    else c.title = 'Nothing selected. Click a part in the viewport or the list (Ctrl/Shift+click adds). Box-select: the Select tool (Q), or Shift+drag on empty space.';
+    if (parts.length || dummies.length) c.removeAttribute('title');
 
     this._buildThing(c, add, !parts.length && !dummies.length);
+    if (parts.length) {
+      // per-part paint override: the last group, right under the Thing's paint groups
+      const multi = parts.length > 1;
+      const ovTag = el('span', { class: 'muted sum-count' });
+      this.controls.push({ el: ovTag, refresh: () => { const n = this.store.selectedParts.filter(overrideActive).length; ovTag.textContent = n ? (multi ? ` (${n} on)` : ' (on)') : ''; } });
+      c.append(section(multi ? `Paint override · ${parts.length} parts` : `Paint override · ${parts[0].name || parts[0].id}`,
+        [add(partOverrideEditor(this.store, { defaults: this.paintDefaults || {}, specs: this.paintControls || {}, directions: this.strokeDirections }))],
+        { key: 'paintOverride', extra: ovTag }));
+    }
     this.refresh();
     if (c.parentElement) c.parentElement.scrollTop = scroll;
   }
@@ -127,8 +137,7 @@ export class Inspector {
     const box = el('div', { class: 'blend-explain' });
     const txt = el('div', { class: 'be-text' });
     const fixes = el('div', { class: 'row buttons be-fixes' });
-    const mode = el('div', { class: 'be-mode hint' });
-    box.append(txt, fixes, mode);
+    box.append(txt, fixes);
     let lastKey = null;
     const refresh = () => {
       const ps = this.store.selectedParts;
@@ -139,8 +148,7 @@ export class Inspector {
       const multi = ps.length > 1 ? ` (${ps.length} selected in ${groups.size} group${groups.size > 1 ? 's' : ''}; showing the primary part "${p.name}")` : '';
       const key = info.text + multi + info.fixes.map((f) => f.id).join();
       const preview = this.hooks.mode && this.hooks.mode() !== 'full';
-      mode.textContent = preview ? 'Preview mode shows the raw, un-fused parts — blending only shows in a Full build (B).' : '';
-      mode.hidden = !preview;
+      box.title = preview ? 'Preview mode shows the raw, un-fused parts — blending only shows in a Full build (B).' : '';
       if (key === lastKey) return;
       lastKey = key;
       box.className = 'blend-explain be-' + info.state;
@@ -157,9 +165,9 @@ export class Inspector {
     const part = st.getPart(partId);
     if (!part) return;
     const s = st.thing.settings;
-    const g = groupOf(part);
+    const g = fuseOf(part, st.thing);
     if (id === 'fuseGroup') {
-      const ids = st.thing.parts.filter((p) => groupOf(p) === g).map((p) => p.id);
+      const ids = st.thing.parts.filter((p) => fuseOf(p, st.thing) === g).map((p) => p.id);
       st.updateParts(ids, `fuse group ${g}`, (p) => { p.merge = true; });
       setStatus(`'${g}' is now fused (merge on for ${ids.length} part${ids.length > 1 ? 's' : ''}) — visible in a Full build`, 'ok');
     } else if (id === 'raiseBlend') {
@@ -191,7 +199,7 @@ export class Inspector {
       add(selectInput('op', ['add', 'subtract'], G((p) => p.op), S('op')((p, v) => { p.op = v; }), { title: 'subtract carves this part out of its (fused) group' })),
     );
     const blendCtls = [
-      add(textInput('group', G((p) => p.group), S('group')((p, v) => { p.group = (v || 'main').trim() || 'main'; }), { list: this.groupList.id, title: 'Parts with the same group become ONE output mesh' })),
+      add(textInput('group', G((p) => p.group), S('group')((p, v) => { p.group = (v || 'main').trim() || 'main'; }), { list: this.groupList.id, title: 'A group keeps parts together in the list. Parts fuse across groups unless a group is isolated (tick isolate on the group in the Parts list); an isolated group becomes its own output mesh.' })),
       add(checkInput('merge', G((p) => p.merge !== false), S('merge')((p, v) => { p.merge = !!v; }), { title: 'A group is fused (smooth-union + re-mesh) if ANY of its parts has merge on' })),
       add(slider('blend', G((p) => p.blend), S('blend')((p, v) => { p.blend = v; }), {
         min: 0, max: 0.2, step: 0.001, nullable: true, disp: LEN_CM, nullText: 'Thing default',
@@ -540,12 +548,12 @@ export class Inspector {
 
   _buildOutput(add) {
     const s = () => this.store.thing.settings;
-    const vcDesc = el('div', { class: 'hint' });
+    const vcDesc = el('div', { hidden: true });
     const vc = selectInput('vertex colours', VERTEX_COLOR_MODES.map((m) => ({ value: m.value, label: m.label })),
       () => s().vertexColors || 'ao',
       (v) => { this.store.update('settings.vertexColors', (d) => { d.settings.vertexColors = v; }); this.store.endGesture(); },
       { title: 'What goes into the exported COLOR_0 vertex colours' });
-    this.controls.push({ el: vcDesc, refresh: () => { const m = VERTEX_COLOR_MODES.find((x) => x.value === (s().vertexColors || 'ao')); vcDesc.textContent = m ? m.desc : ''; } });
+    this.controls.push({ el: vcDesc, refresh: () => { const m = VERTEX_COLOR_MODES.find((x) => x.value === (s().vertexColors || 'ao')); vc.el.title = m ? m.desc : ''; } });
 
     // LOD list
     const lodBox = el('div', { class: 'lod-list' });
@@ -602,7 +610,8 @@ export class Inspector {
         L.push({ ratio: round(Math.max(0.03, prev * 0.4), 2), textured: L.length < 1 });
       })) });
       addBtn.disabled = lods().length >= MAX_LODS;
-      lodBox.append(el('div', { class: 'row buttons' }, [addBtn, el('span', { class: 'hint', text: 'LODs are generated on every Full build and exported as <group>_LOD1, _LOD2 … nodes.' })]));
+      addBtn.title += '. LODs are generated on every Full build and exported as <group>_LOD1, _LOD2 … nodes.';
+      lodBox.append(el('div', { class: 'row buttons' }, [addBtn]));
     };
     rebuildLods();
     this.controls.push({ el: lodBox, refresh: () => { if (JSON.stringify(lods().length) !== lodSig) rebuildLods(); for (const c of lodCtls) c.refresh(); } });

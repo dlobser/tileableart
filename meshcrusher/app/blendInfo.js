@@ -11,14 +11,19 @@
 //   * fusing is only visible in a FULL build — Preview always shows the raw, un-fused parts.
 
 import { fmtLen } from './controls.js';
+import { fuseSetOf, isIsolated } from '../src/pipeline/defaults.js';
 
 export const groupOf = (p) => (p && typeof p.group === 'string' && p.group) || 'main';
+/** The fuse set (= output mesh) a part belongs to: its group when that is isolated, else 'main'. */
+export const fuseOf = (p, thing) => fuseSetOf(p, thing && thing.settings ? thing.settings.groups : undefined);
+/** True when the group fuses on its own. */
+export const groupIsolated = (thing, name) => isIsolated(thing && thing.settings ? thing.settings.groups : undefined, name);
 
-/** Map groupName -> { name, parts: Part[], merged, mergeOn: number, blends: Set } (first-appearance order). */
+/** Map fuseSetName -> { name, parts: Part[], merged, mergeOn: number } (first-appearance order). */
 export function analyzeGroups(thing) {
   const map = new Map();
   for (const p of (thing && thing.parts) || []) {
-    const g = groupOf(p);
+    const g = fuseOf(p, thing);
     if (!map.has(g)) map.set(g, { name: g, parts: [], merged: false, mergeOn: 0 });
     const e = map.get(g);
     e.parts.push(p);
@@ -52,7 +57,7 @@ export function groupBlend(parts) {
 export function explainPart(part, thing, { buildGroups = null } = {}) {
   const s = (thing && thing.settings) || {};
   const groups = analyzeGroups(thing);
-  const g = groups.get(groupOf(part)) || { name: groupOf(part), parts: [part], merged: part.merge !== false, mergeOn: part.merge !== false ? 1 : 0 };
+  const g = groups.get(fuseOf(part, thing)) || { name: fuseOf(part, thing), parts: [part], merged: part.merge !== false, mergeOn: part.merge !== false ? 1 : 0 };
   const others = g.parts.length - 1;
   const fixes = [];
   if (!g.merged) {
@@ -108,12 +113,13 @@ export const groupColor = (i) => GROUP_PALETTE[((i % GROUP_PALETTE.length) + GRO
 export function blendKey(thing) {
   const s = (thing && thing.settings) || {};
   const parts = (thing && thing.parts) || [];
-  return JSON.stringify([s.voxelSize, s.blend, parts.map((p) => [p.id, groupOf(p), p.merge !== false, p.blend ?? null, p.op])]);
+  return JSON.stringify([s.voxelSize, s.blend, s.groups || null, parts.map((p) => [p.id, groupOf(p), p.merge !== false, p.blend ?? null, p.op])]);
 }
 
 /** A free group name based on `base` ('group1', 'knob2', ...). */
 export function uniqueGroupName(thing, base = 'group') {
   const used = new Set(((thing && thing.parts) || []).map(groupOf));
+  used.add('main'); // 'main' is the shared fuse set: a group made here must be a group of its own
   const clean = String(base || 'group').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'group';
   if (!used.has(clean) && !/^group$/.test(clean)) return clean;
   let n = 1;
@@ -130,7 +136,7 @@ export function partFromNote(text, thing) {
     if (p) return { kind: 'part', id: p.id };
   }
   for (const q of quoted) {
-    const inGroup = parts.filter((x) => groupOf(x) === q);
+    const inGroup = parts.filter((x) => fuseOf(x, thing) === q || groupOf(x) === q);
     if (inGroup.length) return { kind: 'group', ids: inGroup.map((p) => p.id), name: q };
   }
   const m = String(text).match(/\b(p\d+)\b/);

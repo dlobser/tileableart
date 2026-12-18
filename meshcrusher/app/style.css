@@ -199,8 +199,9 @@ details.section > summary .sum-count { font-weight: 400; }
 .chip { padding: 0 6px; border-radius: 8px; font-size: 10px; line-height: 15px; font-weight: 600; margin-left: auto; text-transform: uppercase; letter-spacing: 0.5px; }
 .chip.fused { background: #2c4a2a; border-color: #4f7d40; color: #bfeab0; }
 .chip.separate { background: #2a3350; border-color: #4a5c99; color: #c4d0ff; }
-.gh-top { display: flex; align-items: center; gap: 5px; }
-.gh-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gh-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.gh-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 4em; flex: 1 1 4em; }
+.gh-top > .muted { white-space: nowrap; }
 .grp-sw { width: 10px; height: 10px; border-radius: 2px; flex: none; }
 .grp-sw.hatch { background-image: repeating-linear-gradient(45deg, #0008 0 2px, transparent 2px 4px) !important; }
 .gh-blend { display: flex; align-items: center; gap: 4px; font-weight: 400; margin-top: 1px; }
@@ -259,6 +260,8 @@ details.section > summary .sum-count { font-weight: 400; }
 .dual .rule-hist { position: absolute; left: 0; right: 0; top: 1px; width: 100%; height: 18px; opacity: 0.6; pointer-events: none; }
 input[type=number].num-s { width: 48px; }
 .rule-weight { font-size: 11px; }
+.rule-readout { padding: 0 0 2px 4px; }
+.auto-box { display: inline-flex; align-items: center; gap: 2px; font-size: 11px; flex: none; cursor: pointer; }
 .overrides .row .lbl { width: 78px; }
 .ov-x { padding: 0 4px; }
 /* labels take a share of the panel so they grow when it is widened; they wrap at spaces only */
@@ -294,3 +297,16 @@ button:disabled { opacity: 0.45; cursor: default; }
 .help-body kbd { font: 11px/1 ui-monospace, Consolas, monospace; padding: 2px 5px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; background: #0003; white-space: nowrap; }
 .help-keys { border-collapse: collapse; margin: 6px 0; }
 .help-keys td { padding: 3px 14px 3px 0; vertical-align: top; }
+
+.sk-help { display: inline-block; width: 16px; height: 16px; line-height: 16px; text-align: center; border: 1px solid var(--line); border-radius: 50%; color: var(--muted); font-size: 11px; cursor: help; flex: none; }
+
+/* ---- one panel maximised (` key) ---- */
+body.max-viewport #left, body.max-viewport #right, body.max-viewport .vsplit, body.max-viewport #sketch, body.max-viewport #splitter,
+body.max-sketch #left, body.max-sketch #right, body.max-sketch .vsplit, body.max-sketch #viewport, body.max-sketch #splitter,
+body.max-left #center, body.max-left #right, body.max-left .vsplit,
+body.max-right #center, body.max-right #left, body.max-right .vsplit { display: none !important; }
+body.max-viewport #layout, body.max-sketch #layout, body.max-left #layout, body.max-right #layout { grid-template-columns: minmax(0, 1fr) !important; }
+body.max-sketch #sketch { height: auto !important; flex: 1; }
+
+.gh-iso { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; cursor: pointer; }
+.gh-iso input { margin: 0; }

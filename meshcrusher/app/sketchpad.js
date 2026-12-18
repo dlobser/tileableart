@@ -72,7 +72,7 @@ export class SketchPad {
     this.store = store;
     this.hooks = hooks; // { getPreviewData(id), teddy(), outlines() }
     this.view = { cx: 0, cy: 0.3, scale: 300 };
-    this.mode = 'edit';
+    this.mode = 'draw'; // start ready to draw: a newcomer's first move is a stroke
     this.target = 'new';         // draw target: 'replace' | 'new'
     this.plane = 'front';        // plane for new parts
     this.anchor = 'origin';      // 'origin' | 'selection'
@@ -120,8 +120,8 @@ export class SketchPad {
       s.value = value;
       return s;
     };
-    this.modeEdit = el('button', { class: 'seg on', text: 'Edit', title: 'Edit points: drag a point, click an edge to insert, drag on empty canvas to box-select (Shift adds, Ctrl/Alt removes, Ctrl+A all); 2+ selected points get a move / scale / rotate box. Del / right-click removes, double-click or S toggles sharp', onclick: () => this.setMode('edit') });
-    this.modeDraw = el('button', { class: 'seg', text: 'Draw', title: 'Draw a closed freehand outline', onclick: () => this.setMode('draw') });
+    this.modeEdit = el('button', { class: 'seg', text: 'Edit', title: 'Click another part to select it. Edit points: drag a point, click an edge to insert, drag on empty canvas to box-select (Shift adds, Ctrl/Alt removes, Ctrl+A all); 2+ selected points get a move / scale / rotate box. Del / right-click removes, double-click or S toggles sharp', onclick: () => this.setMode('edit') });
+    this.modeDraw = el('button', { class: 'seg on', text: 'Draw', title: 'Draw a closed freehand outline. A click without dragging selects the part under it (Shift / Ctrl adds or removes)', onclick: () => this.setMode('draw') });
     this.targetSel = sel({ new: 'new part', replace: 'replace outline' }, this.target, (v) => { this.target = v; this._fitFor = undefined; this._syncDepthUi(); this._updateHint(); this.redraw(true); }, 'What a drawn stroke does');
     this.planeSel = sel(Object.fromEntries(Object.entries(PLANES).map(([k, v]) => [k, v.label])), this.plane, (v) => this.setPlane(v), 'Plane for new parts. "free 3D": turn the view with right-drag (or Alt+drag) and draw on the plane facing you.');
     this.depthR = el('input', { type: 'range', min: -1, max: 1, step: 0.005, value: 0, class: 'sk-depth', title: 'Depth of the drawing plane: how far it is pushed along its normal (towards you = +). The bright lines show where it cuts the existing parts. Shift+wheel in the pad also moves it.' });
@@ -203,9 +203,11 @@ export class SketchPad {
     ]);
     this.curveBar = bar2;
     this.canvas = el('canvas', { class: 'sk-canvas', tabindex: 0 });
-    this.hint = el('div', { class: 'sk-hint' });
+    // the controls reminder lives in the tooltip of a small '?' at the end of the toolbar
+    this.hint = el('span', { class: 'sk-help', text: '?' });
+    bar.append(this.hint);
     this.wrap = el('div', { class: 'sk-wrap' }, [this.canvas]);
-    c.append(bar, bar2, this.wrap, this.hint);
+    c.append(bar, bar2, this.wrap);
     this.ctx = this.canvas.getContext('2d');
     if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => this.redraw()).observe(this.wrap);
     else window.addEventListener('resize', () => this.redraw());
@@ -219,8 +221,7 @@ export class SketchPad {
     this._fitFor = undefined;
     this._syncDepthUi();
     this._updateHint();
-    // entering Edit shows the selected part in its own coordinates: frame it
-    if (this.editing()) { this._fitFor = this.store.selectedId; this.fit(); }
+    this._holdView(); // the view stays put; F frames the part
     this.redraw(true);
   }
 
@@ -235,8 +236,7 @@ export class SketchPad {
     const t = this.mode === 'draw'
       ? `Draw: drag a closed loop · ${pan}`
       : `Edit: ${bend}drag point · click edge = insert · drag empty = box-select (Shift +, Ctrl/Alt −) · Ctrl+A all · 2+ points: drag box = move (Shift: one axis), handles = scale (Shift uniform, Alt about centre), knob = rotate (Shift 15°) · Del · S sharp · ${pan}`;
-    if (this.hint.textContent === t) return;
-    this.hint.textContent = t;
+    if (this.hint.title === t) return;
     this.hint.title = t;
   }
 
@@ -328,6 +328,28 @@ export class SketchPad {
     return [e.clientX - r.left, e.clientY - r.top];
   }
 
+  /**
+   * The pad's plane changed (another part selected, Edit / Draw switched): keep looking at the same
+   * spot at the same size. The point in the middle of the view stays in the middle and the zoom is
+   * corrected for the new plane's scale. Only F / Fit re-frames.
+   */
+  _holdView() {
+    const M = composeMatrix(this.frameTransform());
+    const O = this._frameM;
+    this._frameM = M;
+    if (!O || O.every((v, i) => Math.abs(v - M[i]) < 1e-9)) return;
+    const { cx, cy } = this.view;
+    const W = [0, 1, 2].map((k) => O[k] * cx + O[4 + k] * cy + O[12 + k]);
+    const inv = invertAffine(M);
+    const nx = inv[0] * W[0] + inv[4] * W[1] + inv[8] * W[2] + inv[12];
+    const ny = inv[1] * W[0] + inv[5] * W[1] + inv[9] * W[2] + inv[13];
+    const len = (A) => Math.hypot(A[0], A[1], A[2]) || 1;
+    if (Number.isFinite(nx) && Number.isFinite(ny)) {
+      this.view.cx = nx; this.view.cy = ny;
+      this.view.scale = clamp(this.view.scale * len(M) / len(O), 10, 50000);
+    }
+  }
+
   fit() {
     const part = this.editing();
     let b;
@@ -395,6 +417,52 @@ export class SketchPad {
     return best;
   }
 
+  /**
+   * The part under a point of the pad (pad-plane coordinates): the one nearest the viewer whose
+   * surface covers the point, preferring solid parts over carving ones. null over empty space.
+   */
+  pickPartAt(local) {
+    const getData = this.hooks.getPreviewData || (() => null);
+    const inv = invertAffine(composeMatrix(this.frameTransform()));
+    const [x, y] = local;
+    let best = null;
+    for (const p of this.store.thing.parts) {
+      const data = getData(p.id);
+      if (!data || !data.positions || !data.indices) continue;
+      const M = multiplyMatrices(inv, composeMatrix(p.transform));
+      const P = data.positions, I = data.indices;
+      const tx = (i) => M[0] * P[i] + M[4] * P[i + 1] + M[8] * P[i + 2] + M[12];
+      const ty = (i) => M[1] * P[i] + M[5] * P[i + 1] + M[9] * P[i + 2] + M[13];
+      const tz = (i) => M[2] * P[i] + M[6] * P[i + 1] + M[10] * P[i + 2] + M[14];
+      let top = -Infinity;
+      for (let t = 0; t + 2 < I.length; t += 3) {
+        const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+        const ax = tx(a), ay = ty(a), bx = tx(b), by = ty(b), cx = tx(c), cy = ty(c);
+        const d = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (Math.abs(d) < 1e-14) continue;
+        const u = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / d;
+        const v = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / d;
+        if (u < 0 || v < 0 || u + v > 1) continue;
+        const z = tz(a) * (1 - u - v) + tz(b) * u + tz(c) * v;
+        if (z > top) top = z;
+      }
+      if (top === -Infinity) continue;
+      const solid = p.op !== 'subtract';
+      if (!best || (solid && !best.solid) || (solid === best.solid && top > best.z)) best = { id: p.id, z: top, solid };
+    }
+    return best ? best.id : null;
+  }
+
+  /** A click (no drag) in the pad: select the part under it. Shift / Ctrl adds or removes. -> handled */
+  _pickClick(e, px, py) {
+    let id = null;
+    try { id = this.pickPartAt(this.toLocal(px, py)); } catch (err) { reportError(err, 'sketch pick'); return false; }
+    if (e.shiftKey || e.ctrlKey || e.metaKey) { if (id) this.store.toggleSelect(id); return !!id; }
+    if (!id || id === this.store.selectedId) return false;
+    this.store.select(id);
+    return true;
+  }
+
   _down(e) {
     this.canvas.focus({ preventScroll: true });
     const [px, py] = this._evtPos(e);
@@ -435,7 +503,7 @@ export class SketchPad {
       return pan();
     }
     if (e.button !== 0) return;
-    if (!part) return pan();
+    if (!part) { pan(); this.drag.pick = true; return; }
     const remove = e.ctrlKey || e.metaKey || e.altKey;
     const add = e.shiftKey;
 
@@ -577,6 +645,10 @@ export class SketchPad {
     if (this.stroke) {
       const s = this.stroke;
       this.stroke = null;
+      // a click without a drag is not a stroke: it selects the part under it
+      let ext = 0;
+      for (const q of s) ext = Math.max(ext, Math.hypot(q[0] - s[0][0], q[1] - s[0][1]) * this.view.scale);
+      if (ext < 4) { const [px, py] = this._evtPos(e); this._pickClick(e, px, py); this.redraw(true); return; }
       this._finishStroke(s);
       this.redraw();
       return;
@@ -589,6 +661,7 @@ export class SketchPad {
       if (this.selPts.has(d.index) && this.selPts.size >= 2) this.deleteSelectedPoints();
       else { this._setSel([d.index], d.index); this.deleteSelectedPoints(); }
     }
+    if (d && d.type === 'pan' && d.pick) { const [px, py] = this._evtPos(e); if (Math.hypot(px - d.sx, py - d.sy) < 4) this._pickClick(e, px, py); }
     if (d && d.type === 'orbit') this._liveRef = false; // the next draw re-renders the reference at full sharpness
     if (d && (d.type === 'point' || d.type === 'deform')) this.store.endGesture();
     if (d && d.type === 'xform') {
@@ -597,7 +670,7 @@ export class SketchPad {
     }
     if (d && d.type === 'marquee') {
       const op = e.ctrlKey || e.metaKey || e.altKey ? 'remove' : e.shiftKey ? 'add' : 'replace';
-      if (Math.hypot(d.x - d.sx, d.y - d.sy) < 4) { if (op === 'replace') this._clearSel(); }
+      if (Math.hypot(d.x - d.sx, d.y - d.sy) < 4) { if (!this._pickClick(e, d.sx, d.sy) && op === 'replace') this._clearSel(); } // click: pick the part under it
       else this._marqueeSelect(d, op);
     }
     this.redraw();
@@ -1282,8 +1355,7 @@ export class SketchPad {
     // Fit the view to a part only when that part's outline is what the pad is editing. While
     // drawing new parts the view must stay exactly where the user left it (a finished stroke
     // selects the new part, which used to re-frame the pad on the origin).
-    const sel = this.editing() ? this.store.selectedId : null;
-    if (sel !== this._fitFor) { this._fitFor = sel; if (sel) this.fit(); }
+    this._holdView(); // selecting never moves the view; F frames the part
     const part = this.store.selected;
     if (this.smoothBox) this.smoothBox.checked = part ? part.outline.smooth !== false : true;
     this._syncCurveBar();
@@ -1333,6 +1405,7 @@ export class SketchPad {
   }
 
   _draw() {
+    try { this._frameM = composeMatrix(this.frameTransform()); } catch { /* keep the last one */ }
     const cv = this.canvas, ctx = this.ctx;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = this.wrap.clientWidth || 1, h = this.wrap.clientHeight || 1;
@@ -1478,14 +1551,20 @@ export class SketchPad {
     return this._refKey;
   }
 
+  /** Identifies the plane the pad is showing (position, orientation and scale). */
+  _frameKey() { return composeMatrix(this.frameTransform()).map((v) => Math.round(v * 1e6)).join(); }
+
   _drawReference(ctx, w, h, dpr) {
     const layers = this._refLayers();
     if (!layers.plain.length && !layers.strong.length) return;
     const key = this._refContentKey(layers);
     let ref = this._ref;
-    if (this._liveRef && (!ref || ref.key !== key)) {
-      // the free view is being turned: render now, at half sharpness, so the shapes follow the drag
-      try { const r = this._rasterRef(layers, key, null, 768); if (r) { r.low = true; ref = this._ref = r; this._refSharp = null; } } catch (e) { reportError(e, 'sketch reference'); }
+    const fk = this._frameKey();
+    // The picture of the other shapes is drawn in the plane it was made for. When the plane has changed
+    // (another part selected in Edit, Edit / Draw switched) the old picture would sit in the wrong place
+    // for a moment, so it is redrawn at once; the same while the free view is being turned.
+    if ((this._liveRef || (ref && ref.fk !== fk)) && (!ref || ref.key !== key || ref.fk !== fk)) {
+      try { const r = this._rasterRef(layers, key, null, 768); if (r) { r.low = true; r.fk = fk; ref = this._ref = r; this._refSharp = null; if (!this._liveRef) this._scheduleRefRaster(150); } else if (ref && ref.fk !== fk) ref = this._ref = null; } catch (e) { reportError(e, 'sketch reference'); }
     } else if (!ref || ref.key !== key || ref.low) this._scheduleRefRaster(!ref ? 0 : 150);
     if (ref) {
       const sharp = this._refSharp && this._refSharp.key === ref.key ? this._refSharp : null;
@@ -1541,6 +1620,7 @@ export class SketchPad {
         const key = this._refContentKey(layers);
         if (this._ref && this._ref.key === key && !this._ref.low) return;
         this._ref = this._rasterRef(layers, key, null);
+        if (this._ref) this._ref.fk = this._frameKey();
         this._refSharp = null;
         this.redraw();
       } catch (e) { reportError(e, 'sketch reference'); }

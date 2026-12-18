@@ -35,8 +35,9 @@ export class PlanesPanel {
     const focusedKey = document.activeElement && this.list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
     this._sig = sig;
     this.list.innerHTML = '';
+    this.list.removeAttribute('title');
     if (!ds.length) {
-      this.list.append(el('div', { class: 'hint', text: 'No planes. Add a floor for contact shadows / AO under the object.' }));
+      this.list.title = 'No planes. Add a floor for contact shadows / AO under the object.';
       return;
     }
     const upd = (id, label, fn, coalesce) => this.store.updateDummy(id, label, fn, coalesce ? { coalesce: label + ':' + id } : {});

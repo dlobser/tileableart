@@ -11,17 +11,19 @@
 import { el, guard, log, setStatus, clone, downloadBlob, sanitizeName, round } from './util.js';
 import { slider, selectInput, checkInput, colorInput, textInput, MIXED, fmtLen } from './controls.js';
 import * as api from './api.js';
+import { migrateRangeKeys } from '../src/surface/paintRules.js';
 
 // ---- paint option controls ------------------------------------------------------------------
 
 /** Plain-language one-liners for the painter options (tooltips). */
 export const PAINT_HELP = {
-  strokeLength: 'Stroke length along the surface (m). Unchecked = auto (~28% of the object size).',
-  strokeWidth: 'Brush width (m). Unchecked = auto (~3% of the object size).',
-  strokeLengthMin: 'Shortest strokes, as a fraction of the stroke length (each stroke gets a random length between min and max)',
-  strokeLengthMax: 'Longest strokes, as a multiple of the stroke length',
-  strokeWidthMin: 'Narrowest strokes, as a fraction of the brush width (each stroke gets a random width between min and max)',
-  strokeWidthMax: 'Widest strokes, as a multiple of the brush width',
+  strokeLength: 'Typical stroke length along the surface. "auto" ticked = about 28% of the object size; untick it to set your own length.',
+  strokeLengthVariation: 'How different the stroke lengths are. 0 = every stroke the typical length, 0.5 = 0.75x to 1.25x, 1 = 0.25x to 3x. The number of strokes adjusts so the coverage stays the same.',
+  strokeWidth: 'Typical brush width. "auto" ticked = about 3% of the object size; untick it to set your own width.',
+  strokeWidthVariation: 'How different the brush widths are. 0 = all the same, 0.3 = 0.85x to 1.15x, 0.5 = 0.75x to 1.25x, 1 = 0.25x to 3x.',
+  brush: 'Brush tip: flat (the classic flat brush), round (soft round tip, round ends, even edges), fan (separate splayed bristle tracks with gaps), bristle (coarse dry bristles, broken ragged coverage), blob (thick wet paint, lumpy edge). Changes colour and normal-map relief together.',
+  brushRoundness: 'Ends of the strokes: 0 = cut square, 0.35 = the usual blunt flat-brush ends, 1 = fully rounded. A round brush is always fairly round.',
+  brushAngle: 'Degrees the brush tip is turned from square-on to the stroke (like a chisel / calligraphy brush): the stroke gets narrower by cos(angle) and both ends are cut on the slant. 0 = square-on.',
   strokeCurve: '0 = straight strokes that follow the guide, 1 = swirly, wavering strokes',
   strokeDirection: 'Which way strokes run: along each part, around it, vertical, horizontal or random',
   strokeTaper: 'How much strokes narrow towards the end',
@@ -30,23 +32,34 @@ export const PAINT_HELP = {
   strokeContrast: 'Strength of bristle streaks, darker rims and loaded starts',
   underpainting: 'Broad thin first-layer strokes',
   hueJitter: 'Per-stroke hue variation', valueJitter: 'Per-stroke lightness variation', satJitter: 'Per-stroke saturation variation',
-  saturation: 'Global saturation multiplier', bleed: 'How far strokes drag their starting colour (smear across parts)',
-  pickup: 'Chance a stroke picks up colour 2 or a neighbour\'s colour', flow: 'How much strokes meander away from the part axis',
+  saturation: 'Global saturation multiplier', bleed: 'How far each stroke carries the colour of the spot where it started before it fades into the local colour (only shows where strokes cross into another colour)',
+  pickup: 'Chance a stroke is loaded with some colour 2 or a neighbouring part\'s colour (12% = a few strokes)',
+  smear: 'Wet-on-wet: each stroke drags the paint already underneath along its direction (other strokes and the part colours), in liquid streaks that fade along the stroke. 0 = off.',
+  flow: 'How much strokes meander away from the part axis',
   cavity: 'Darker crevices, lighter convex edges', grime: 'Darker, warmer dirt towards the ground and in cavities',
   topLight: 'Baked soft light from above', undercoat: 'Colour seen in missed spots and stroke gaps (unchecked = auto)',
   missed: 'Spots where the undercoat shows through', speckle: 'Tiny flecks', dabs: 'Small round dabs on top',
-  impasto: 'Paint-thickness ridge shading along stroke edges',
   normalStrength: 'Strength of the brush-stroke normal map (relief of ridges and bristles). 0 = no normal map.',
+  normalSoftness: 'Softens the brush-stroke relief before the normal map is made: fine bristle grooves fade first, at 1 only the broad stroke mounds remain. 0 = full detail.',
 };
+
+/** shorter labels than the camel-case split, where that reads badly */
+const PAINT_LABELS = { strokeLengthVariation: 'length variation', strokeWidthVariation: 'width variation', brushAngle: 'brush angle °', normalSoftness: 'normal softness' };
 
 /**
  * One painter-option control. defaults = DEFAULT_PAINT, specs = PAINT_CONTROLS, directions =
  * STROKE_DIRECTIONS. get() -> value (undefined = default), set(v, final).
  */
-/** 'strokeLengthMin' -> 'stroke length min' (readable, and able to wrap in a narrow panel) */
-export const paintLabel = (k) => String(k).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
+/** 'strokeTaper' -> 'stroke taper' (readable, and able to wrap in a narrow panel) */
+export const paintLabel = (k) => PAINT_LABELS[k] || String(k).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
 
-export function paintControl(k, { defaults, specs, directions }, get, set, label = paintLabel(k)) {
+export function paintControl(k, ctx, get, set, label = paintLabel(k)) {
+  const c = paintControlFor(k, ctx, get, set, label);
+  if (c && c.el) c.el.dataset.paintKey = k; // lets tests (and CSS) find a setting's row
+  return c;
+}
+
+function paintControlFor(k, { defaults, specs, directions }, get, set, label) {
   const def = defaults ? defaults[k] : undefined;
   const spec = specs ? specs[k] : null;
   const title = PAINT_HELP[k] || k;
@@ -56,9 +69,10 @@ export function paintControl(k, { defaults, specs, directions }, get, set, label
   if (options) return selectInput(label, options, getV, (v) => set(v, true), { title });
   const isLen = spec && spec.unit === 'm';
   if (spec && Number.isFinite(spec.min) && Number.isFinite(spec.max) && (typeof def === 'number' || def === null || def === undefined)) {
+    const nullable = def === null || !!spec.auto;
     return slider(label, getV, set, {
-      min: spec.min, max: spec.max, step: spec.step || 0.01, nullable: def === null || !!spec.auto, title,
-      readout: isLen ? fmtLen : null, nullText: 'auto', nullLabel: 'set a value (unchecked = auto)',
+      min: spec.min, max: spec.max, step: spec.step || 0.01, nullable, autoBox: nullable, title,
+      readout: isLen ? fmtLen : null, nullText: '–', nullLabel: 'ticked = automatic (from the object size); untick to set your own value',
       disp: null,
     });
   }
@@ -89,7 +103,7 @@ export function paintControl(k, { defaults, specs, directions }, get, set, label
 
 /** Ordered painter option keys (stroke shape first). */
 export function paintKeys(defaults) {
-  const FIRST = ['strokeLength', 'strokeLengthMin', 'strokeLengthMax', 'strokeWidth', 'strokeWidthMin', 'strokeWidthMax', 'strokeCurve', 'strokeDirection'];
+  const FIRST = ['strokeLength', 'strokeLengthVariation', 'strokeWidth', 'strokeWidthVariation', 'brush', 'brushRoundness', 'brushAngle', 'strokeCurve', 'strokeDirection'];
   const keys = Object.keys(defaults || {});
   return [...FIRST.filter((k) => keys.includes(k)), ...keys.filter((k) => !FIRST.includes(k))];
 }
@@ -150,6 +164,25 @@ export function normalizeExamples(x) {
     }
   } catch { /* none */ }
   return out;
+}
+
+/**
+ * Plain-words readout of a rule's range (weight = smoothstep(a, b, value), a = min handle, b = max handle)
+ * over the driver's range [lo, hi], e.g. "none below 0.20, full above 0.60, blending between".
+ */
+export function ruleReadout(a, b, lo = -Infinity, hi = Infinity) {
+  const f = (v) => Number(v).toFixed(2);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return '';
+  if (a <= b) {
+    if (b <= lo) return 'applies fully everywhere (the whole driver range is at or above max)';
+    if (a >= hi) return 'applies nowhere (the whole driver range is at or below min)';
+    if (a === b) return `none below ${f(a)}, full from ${f(a)} up (hard step)`;
+    return `none below ${f(a)}, full above ${f(b)}, blending between` + (a <= lo && b >= hi ? ' (a ramp across the whole range: half weight at ' + f((a + b) / 2) + ')' : '');
+  }
+  // inverted: full at low values
+  if (b >= hi) return 'applies fully everywhere (the whole driver range is at or below max)';
+  if (a <= lo) return 'applies nowhere (the whole driver range is at or above min)';
+  return `full below ${f(b)}, none above ${f(a)}, blending between (inverted)` + (b <= lo && a >= hi ? ' (a ramp across the whole range: half weight at ' + f((a + b) / 2) + ')' : '');
 }
 
 const smooth01 = (e0, e1, x) => { if (e0 === e1) return x >= e1 ? 1 : 0; const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
@@ -213,9 +246,11 @@ export function checkPreset(p) {
 /** Apply { paint, paintRules, ao } to the document as ONE undo step. which: { paint, rules, ao } booleans. */
 export function applyPreset(store, preset, which, label) {
   const parts = [];
+  // presets saved before the length / width variation sliders carry min / max ranges: convert them
+  const mig = (p) => (p && typeof p === 'object' ? migrateRangeKeys(clone(p)) : p);
   store.update(label, (d) => {
-    if (which.paint && preset.paint) { d.settings.paint = clone(preset.paint); parts.push('paint'); }
-    if (which.rules && (preset.paintRules || preset.paint)) { d.settings.paintRules = ensureRuleIds(clone(preset.paintRules || [])); parts.push(`${(preset.paintRules || []).length} rule(s)`); }
+    if (which.paint && preset.paint) { d.settings.paint = mig(preset.paint); parts.push('paint'); }
+    if (which.rules && (preset.paintRules || preset.paint)) { d.settings.paintRules = ensureRuleIds(clone(preset.paintRules || []).map((r) => (r && r.paint ? { ...r, paint: mig(r.paint) } : r))); parts.push(`${(preset.paintRules || []).length} rule(s)`); }
     if (which.ao && preset.ao && typeof preset.ao === 'object') { d.settings.ao = { ...(d.settings.ao || {}), ...clone(preset.ao) }; parts.push('occlusion'); }
   });
   store.endGesture();
@@ -254,8 +289,10 @@ export function presetBar(store) {
   };
   const sync = () => {
     const p = selected();
+    desc.hidden = !(!p && presetError);
     if (!p && presetError) { desc.textContent = presetError; btnOverwrite.disabled = btnDelete.disabled = true; return; }
-    desc.textContent = p ? (p.description || (p.builtin ? 'Built-in preset.' : 'Saved preset.')) : 'A preset holds the Paint options, the Paint rules and the occlusion colour / bounce / strength.';
+    const tipText = p ? (p.description || (p.builtin ? 'Built-in preset.' : 'Saved preset.')) : 'A preset holds the Paint options, the Paint rules and the occlusion colour / bounce / strength.';
+    if (desc.parentElement) desc.parentElement.title = tipText;
     btnOverwrite.disabled = !p || p.builtin;
     btnDelete.disabled = !p || p.builtin;
   };
@@ -422,10 +459,11 @@ export function rulesEditor(store, ctx) {
   }));
 
   root.append(
-    el('div', { class: 'row hint' }, [el('span', { text: 'Rules blend extra paint settings and a tint in by a surface property: weight = smoothstep(min, max, value). Later rules paint over earlier ones. Visible in Full build.' })]),
     list,
     el('div', { class: 'row buttons' }, [addBtn, exSel]),
   );
+
+  addBtn.title += '. Rules blend extra paint settings and a tint in by a surface property: weight = smoothstep(min, max, value). Later rules paint over earlier ones. Visible in Full build.';
 
   function histogram(canvas, driverId, d) {
     const data = hooks.driverData ? hooks.driverData() : null;
@@ -474,7 +512,7 @@ export function rulesEditor(store, ctx) {
       btn('⧉', 'duplicate', () => editList('duplicate rule', (l) => { const i = l.findIndex((x) => x.id === id); if (i < 0) return; const c = clone(l[i]); c.id = nextRuleId(l); c.name = (c.name || 'rule') + ' copy'; l.splice(i + 1, 0, c); })),
       btn('×', 'delete rule', () => editList('delete rule', (l) => { const i = l.findIndex((x) => x.id === id); if (i >= 0) l.splice(i, 1); }), 'danger'),
     ]);
-    const descEl = el('div', { class: 'hint rule-desc' });
+    const descEl = el('div', { hidden: true });
 
     // dual min/max slider over the driver's range
     const step = 0.01;
@@ -486,7 +524,7 @@ export function rulesEditor(store, ctx) {
     const maxNum = el('input', { type: 'number', class: 'num num-s', step, title: 'max: weight is 1 at (and beyond) this value' });
     const weightTxt = el('span', { class: 'muted rule-weight' });
     const setMinMax = (a, b) => editRule(id, 'rule range', (q) => { q.min = round(a, 4); q.max = round(b, 4); });
-    const live = () => { minNum.value = rmin.value; maxNum.value = rmax.value; weightTxt.textContent = weightText(Number(rmin.value), Number(rmax.value)); };
+    const live = () => { minNum.value = rmin.value; maxNum.value = rmax.value; weightTxt.textContent = weightText(Number(rmin.value), Number(rmax.value), drv()); };
     rmin.addEventListener('input', live); rmax.addEventListener('input', live);
     rmin.addEventListener('change', guard(() => setMinMax(Number(rmin.value), R().max)));
     rmax.addEventListener('change', guard(() => setMinMax(R().min, Number(rmax.value))));
@@ -495,11 +533,11 @@ export function rulesEditor(store, ctx) {
       inp.addEventListener('change', guard(() => { const v = Number(inp.value); if (!Number.isFinite(v)) return; if (isMin) setMinMax(v, R().max); else setMinMax(R().min, v); }));
     }
     const invert = btn('⇄', 'invert: swap min and max (weight 1 where it was 0)', () => editRule(id, 'invert rule', (q) => { const t = q.min; q.min = q.max; q.max = t; }));
-    const weightText = (a, b) => (a <= b ? `0 below ${round(a, 2)}, full above ${round(b, 2)}` : `full below ${round(b, 2)}, 0 above ${round(a, 2)} (inverted)`);
+    const weightText = (a, b, d) => ruleReadout(a, b, d && d.min, d && d.max);
     const driverRow = el('div', { class: 'row' }, [el('label', { class: 'lbl', text: 'driver' }), el('div', { class: 'ctl' }, [dsel])]);
-    const rangeRow = el('div', { class: 'row rule-range' }, [el('label', { class: 'lbl', text: 'range', title: 'weight goes from 0 at min to 1 at max' }), el('div', { class: 'ctl' }, [dual])]);
+    const rangeRow = el('div', { class: 'row rule-range', title: 'The rule is a ramp, not a window: its weight is 0 at the min handle and rises smoothly to full (1) at the max handle; past max it stays full. Drag max below min to invert.' }, [el('label', { class: 'lbl', text: 'range' }), el('div', { class: 'ctl' }, [dual])]);
     const numRow = el('div', { class: 'row' }, [el('label', { class: 'lbl', text: 'min → max' }), el('div', { class: 'ctl' }, [minNum, el('span', { class: 'muted', text: '→' }), maxNum, invert])]);
-    const weightRow = el('div', { class: 'row hint' }, [el('span', { class: 'lbl' }), weightTxt]);
+    const weightRow = el('div', { class: 'rule-readout', title: 'where this rule applies, from its driver range and the two handles' }, [weightTxt]);
 
     // tint
     const tint = colorInput('tint', () => R().tint ?? null, (v) => editRule(id, 'rule tint', (q) => { q.tint = v; }), { nullable: true, title: 'colour the base paint is pulled toward where the rule applies' });
@@ -518,7 +556,7 @@ export function rulesEditor(store, ctx) {
       ovCtls.push(c);
       ovBox.append(c.el);
     }
-    const allKeys = paintKeys(ctx.defaults || {}).filter((k) => !/^stroke(Length|Width)(Min|Max)$/.test(k)); // ranges are global, not per rule
+    const allKeys = paintKeys(ctx.defaults || {});
     if (!allKeys.includes('normalStrength')) allKeys.push('normalStrength');
     const addOv = el('select', { title: 'Override a paint option where this rule applies (blended in by weight)' }, [el('option', { value: '', text: '+ override…' }),
       ...allKeys.filter((k) => !(k in ov)).map((k) => el('option', { value: k, text: k }))]);
@@ -534,9 +572,9 @@ export function rulesEditor(store, ctx) {
       editRule(id, 'add override ' + k, (q) => { q.paint = { ...(q.paint || {}), [k]: v }; });
     }));
 
+    addOv.title += '. Overrides are blended in by weight; stroke settings are picked where each stroke starts, so long strokes run a little past the edge; texel settings like cavity / grime / normalStrength follow the mask exactly. With no overrides a rule only tints.';
     const box = el('div', { class: 'rule' + (r.enabled === false ? ' off' : '') }, [
       head, driverRow, descEl, rangeRow, numRow, weightRow, tint.el, tintAmt.el,
-      el('div', { class: 'row hint ov-hint' }, [el('span', { text: Object.keys(ov).length ? 'overrides (blended in by weight; stroke settings are picked where each stroke starts, so long strokes run a little past the edge; texel settings like cavity / grime / normalStrength follow the mask exactly):' : 'no overrides: this rule only tints' })]),
       ovBox,
       el('div', { class: 'row' }, [addOv]),
     ]);
@@ -548,13 +586,13 @@ export function rulesEditor(store, ctx) {
       on.checked = q.enabled !== false;
       if (document.activeElement !== name) name.value = q.name || '';
       if (document.activeElement !== dsel) dsel.value = q.driver;
-      descEl.textContent = d.desc || '';
+      dsel.title = 'what surface property drives this rule' + (d.desc ? ': ' + d.desc : '');
       for (const inp of [rmin, rmax]) { inp.min = String(d.min); inp.max = String(d.max); }
       if (document.activeElement !== rmin) rmin.value = String(q.min);
       if (document.activeElement !== rmax) rmax.value = String(q.max);
       if (document.activeElement !== minNum) minNum.value = String(round(q.min, 4));
       if (document.activeElement !== maxNum) maxNum.value = String(round(q.max, 4));
-      weightTxt.textContent = weightText(q.min, q.max);
+      weightTxt.textContent = weightText(q.min, q.max, d);
       eye.classList.toggle('on', !!(hooks.previewRuleId && hooks.previewRuleId() === id));
       histogram(hist, q.driver, d);
       tint.refresh(); tintAmt.refresh();
@@ -569,7 +607,7 @@ export function rulesEditor(store, ctx) {
     list.innerHTML = '';
     controls = [];
     const rs = rules();
-    if (!rs.length) list.append(el('div', { class: 'hint', text: 'No rules. Example: driver "faces up", range 0.4 → 0.9, a pale tint and a higher valueJitter override = dusty tops.' }));
+    list.title = rs.length ? '' : 'No rules. Example: driver "faces up", range 0.4 → 0.9, a pale tint and a higher valueJitter override = dusty tops.';
     rs.forEach((r, i) => { if (!r || !r.id) return; const c = buildRule(r, i, rs.length); controls.push(c); list.append(c.el); });
   };
   const refresh = () => {
@@ -577,6 +615,119 @@ export function rulesEditor(store, ctx) {
     for (const c of controls) c.refresh();
   };
   rebuild();
+  return { el: root, refresh };
+}
+
+// ---- per-part paint override -----------------------------------------------------------------
+
+const NEW_OVERRIDE = () => ({ enabled: true, paint: {}, tint: null, tintAmount: 0.5 });
+/** A part's paint override, or null. */
+export const overrideOf = (p) => (p && p.paintOverride && typeof p.paintOverride === 'object' ? p.paintOverride : null);
+/** True when the part's override is on and changes something. */
+export function overrideActive(p) {
+  const o = overrideOf(p);
+  return !!o && o.enabled !== false && (Object.keys(o.paint || {}).length > 0 || (!!o.tint && (o.tintAmount ?? 0.5) > 0));
+}
+
+/**
+ * Editor for the paint override of the selected part(s): part.paintOverride = { enabled, paint, tint,
+ * tintAmount } (applied by src/surface/paintRules.js normalizePartOverrides). Edits go to every
+ * selected part. ctx = { defaults, specs, directions } as for paintControl.
+ */
+export function partOverrideEditor(store, ctx) {
+  const root = el('div', { class: 'rules part-override' });
+  const body = el('div');
+  root.append(body);
+  let controls = [];
+  let sig = null;
+
+  const sel = () => store.selectedParts;
+  const shared = (fn) => () => {
+    const ps = sel();
+    if (!ps.length) return undefined;
+    const v0 = fn(ps[0]);
+    const k0 = JSON.stringify(v0 ?? null);
+    for (let i = 1; i < ps.length; i++) if (JSON.stringify(fn(ps[i]) ?? null) !== k0) return MIXED;
+    return v0;
+  };
+  /** fn(override) -> new override, for every selected part */
+  const edit = (label, fn) => {
+    const ids = sel().map((p) => p.id);
+    if (!ids.length) return;
+    store.updateParts(ids, label, (p) => {
+      const o = overrideOf(p) || NEW_OVERRIDE();
+      p.paintOverride = fn({ ...NEW_OVERRIDE(), ...o, paint: { ...(o.paint && typeof o.paint === 'object' ? o.paint : {}) } });
+    });
+    store.endGesture();
+  };
+  const keysOf = () => { const k = new Set(); for (const p of sel()) for (const x of Object.keys((overrideOf(p) || {}).paint || {})) k.add(x); return [...k]; };
+
+  function rebuild() {
+    body.innerHTML = '';
+    controls = [];
+    const ps = sel();
+    if (!ps.length) return;
+    const keys = keysOf();
+    const any = ps.some((p) => overrideOf(p));
+
+    const on = checkInput('use override', shared((p) => { const o = overrideOf(p); return !!o && o.enabled !== false; }),
+      (v) => edit(v ? 'paint override on' : 'paint override off', (o) => ({ ...o, enabled: !!v })),
+      { title: 'Paint this part with its own settings instead of the Thing\'s. Shows in a Full build.' });
+    const tint = colorInput('tint', shared((p) => (overrideOf(p) || {}).tint ?? null), (v) => edit('override tint', (o) => ({ ...o, tint: v })),
+      { nullable: true, title: 'colour this part\'s paint is pulled toward' });
+    const tintAmt = slider('tint amount', shared((p) => (overrideOf(p) || {}).tintAmount ?? 0.5), (v) => edit('override tint amount', (o) => ({ ...o, tintAmount: v })),
+      { min: 0, max: 1, step: 0.01, title: 'how far toward the tint' });
+    controls.push(on, tint, tintAmt);
+
+    const ovBox = el('div', { class: 'overrides' });
+    for (const k of keys) {
+      const c = paintControl(k, ctx, shared((p) => { const q = (overrideOf(p) || {}).paint || {}; return k in q ? q[k] : undefined; }),
+        (v) => edit('override ' + k, (o) => ({ ...o, paint: { ...o.paint, [k]: v } })));
+      const rm = el('button', { class: 'danger ov-x', text: '×', title: `remove the ${k} override (back to the Thing's setting)`,
+        onclick: guard(() => edit('remove override ' + k, (o) => { const q = { ...o.paint }; delete q[k]; return { ...o, paint: q }; })) });
+      c.el.classList.add('override');
+      const ctl = c.el.querySelector('.ctl');
+      (ctl || c.el).append(rm);
+      controls.push(c);
+      ovBox.append(c.el);
+    }
+
+    const allKeys = paintKeys(ctx.defaults || {});
+    if (!allKeys.includes('normalStrength')) allKeys.push('normalStrength');
+    const addOv = el('select', { title: 'Pick a paint setting to change on this part only' }, [el('option', { value: '', text: '+ setting…' }),
+      ...allKeys.filter((k) => !keys.includes(k)).map((k) => el('option', { value: k, text: paintLabel(k) }))]);
+    addOv.addEventListener('change', guard(() => {
+      const k = addOv.value;
+      if (!k) return;
+      const cur = store.thing.settings.paint || {};
+      let v = cur[k] !== undefined ? cur[k] : ctx.defaults ? ctx.defaults[k] : undefined;
+      if (v === undefined || v === null) {
+        const spec = ctx.specs && ctx.specs[k];
+        v = spec && Number.isFinite(spec.min) && Number.isFinite(spec.max) ? round((spec.min + spec.max) / 2, 3) : k === 'normalStrength' ? 0.6 : 0.5;
+      }
+      edit('add override ' + k, (o) => ({ ...o, enabled: true, paint: { ...o.paint, [k]: v } }));
+    }));
+    const clear = el('button', { text: 'clear', title: 'Remove this part\'s paint override', onclick: guard(() => {
+      const ids = sel().map((p) => p.id);
+      store.updateParts(ids, 'clear paint override', (p) => { delete p.paintOverride; });
+      store.endGesture();
+    }) });
+    clear.disabled = !any;
+    addOv.title += '. Settings added here replace the Thing\'s paint settings on this part; everything else stays as the Thing has it. Shows in a Full build.';
+
+    body.append(
+      on.el, tint.el, tintAmt.el, ovBox,
+      el('div', { class: 'row buttons' }, [addOv, clear]),
+    );
+  }
+
+  const structSig = () => JSON.stringify(sel().map((p) => [p.id, !!overrideOf(p), Object.keys((overrideOf(p) || {}).paint || {})]));
+  const refresh = () => {
+    const s2 = structSig();
+    if (s2 !== sig) { sig = s2; rebuild(); }
+    for (const c of controls) c.refresh();
+  };
+  refresh();
   return { el: root, refresh };
 }
 

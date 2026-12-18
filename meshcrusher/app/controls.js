@@ -35,15 +35,18 @@ export function row(label, ...controls) {
  *       disp: { k, unit } (the number box shows value*k, e.g. metres shown as cm),
  *       readout: (v) => string (small text after the box, e.g. fmtLen),
  *       live: (v) => void (cheap in-place preview while dragging; never touches the store),
- *       nullLabel: tooltip of the nullable checkbox.
+ *       nullLabel: tooltip of the nullable checkbox,
+ *       autoBox: the nullable checkbox reads "auto" and is TICKED while the value is null (automatic);
+ *                unticking it sets the slider's value.
  */
 export function slider(label, get, set, opts = {}) {
-  const { min = 0, max = 1, step = 0.01, nullable = false, title, disp = null, readout = null, live = null } = opts;
+  const { min = 0, max = 1, step = 0.01, nullable = false, title, disp = null, readout = null, live = null, autoBox = false } = opts;
   const k = disp && disp.k ? disp.k : 1;
   const range = el('input', { type: 'range', min, max, step });
   const num = el('input', { type: 'number', step: round(step * k, 6), class: 'num' });
   const ro = readout ? el('span', { class: 'readout muted' }) : null;
-  const on = nullable ? el('input', { type: 'checkbox', title: opts.nullLabel || 'override (unchecked = default / auto)' }) : null;
+  const on = nullable ? el('input', { type: 'checkbox', title: opts.nullLabel || (autoBox ? 'ticked = automatic; untick to set your own value' : 'override (unchecked = default / auto)') }) : null;
+  const onEl = on && autoBox ? el('label', { class: 'auto-box', title: on.title }, [on, el('span', { text: 'auto' })]) : on;
   const showNum = (v) => { if (!focused(num)) num.value = fmt(round(v * k, 6)); if (ro) ro.textContent = readout(v); };
   const commit = (v) => { if (Number.isFinite(v)) set(v, true); };
   range.addEventListener('input', guard(() => {
@@ -55,14 +58,14 @@ export function slider(label, get, set, opts = {}) {
   num.addEventListener('change', guard(() => { if (num.value === '') return; commit(Number(num.value) / k); }));
   num.addEventListener('keydown', (e) => { if (e.key === 'Enter') num.blur(); e.stopPropagation(); });
   if (on) on.addEventListener('change', guard(() => {
-    if (on.checked) commit(Number(range.value || min));
+    if (on.checked !== autoBox) commit(Number(range.value || min));
     else set(null, true);
   }));
   const refresh = () => {
     const v = get();
     const mixed = v === MIXED;
     const isNull = !mixed && (v === null || v === undefined);
-    if (on) { on.indeterminate = mixed; on.checked = !isNull && !mixed; range.disabled = isNull; num.disabled = isNull; }
+    if (on) { on.indeterminate = mixed; on.checked = autoBox ? isNull && !mixed : !isNull && !mixed; range.disabled = isNull; num.disabled = isNull; }
     range.classList.toggle('mixed', mixed);
     num.placeholder = mixed ? 'mixed' : isNull ? 'auto' : '';
     if (mixed) { if (!focused(num)) num.value = ''; if (ro) ro.textContent = 'mixed'; return; }
@@ -75,7 +78,7 @@ export function slider(label, get, set, opts = {}) {
     }
   };
   const lbl = label + (disp && disp.unit ? ` (${disp.unit})` : '');
-  const r = row(lbl, ...(on ? [on] : []), range, num, ...(ro ? [ro] : []));
+  const r = row(lbl, ...(onEl ? [onEl] : []), range, num, ...(ro ? [ro] : []));
   if (title) r.title = title;
   return { el: r, refresh, range, num };
 }
@@ -167,7 +170,7 @@ export function vecInput(label, get, set, step = 0.01, n = 3) {
 
 // ---- collapsible sections with remembered open/closed state ---------------------------------
 
-const SECTIONS_KEY = 'meshcrusher.sections.v1';
+const SECTIONS_KEY = 'meshcrusher.sections.v2'; // v2: every group starts closed
 let sectionState = null;
 function loadSections() {
   if (sectionState) return sectionState;
@@ -189,16 +192,23 @@ export function rememberSection(key, open) {
  * <details> section. key: remembers open/closed across rebuilds and reloads. extra: nodes placed
  * in the summary line (e.g. a count). onToggle(open) is called after the user opens / closes it.
  */
-export function section(title, children, { open = true, key = null, extra = null, onToggle = null, cls = '' } = {}) {
-  const d = el('details', { class: 'section' + (cls ? ' ' + cls : ''), open: sectionOpen(key, open) }, [
-    el('summary', {}, [el('span', { class: 'sum-title', text: title }), ...(extra ? [].concat(extra) : [])]),
-    ...children,
+export function section(title, children, { open = false, key = null, extra = null, onToggle = null, cls = '' } = {}) {
+  // tips (hintRow) are not laid out: they become the hover tooltip of the section's title
+  const tips = children.filter((c) => c && c.dataset && c.dataset.tip).map((c) => c.dataset.tip);
+  const sum = el('summary', {}, [el('span', { class: 'sum-title', text: title }), ...(extra ? [].concat(extra) : [])]);
+  if (tips.length) sum.title = tips.join('\n\n');
+  const d = el('details', { class: 'section' + (cls ? ' ' + cls : ''), open: sectionOpen(key, false) }, [ // every group starts closed; a group the user opened stays open
+    sum,
+    ...children.filter((c) => !(c && c.dataset && c.dataset.tip)),
   ]);
   if (key) d.dataset.section = key;
   d.addEventListener('toggle', () => { rememberSection(key, d.open); if (onToggle) onToggle(d.open); });
   return d;
 }
 
+/** A tip. section() shows it as the tooltip of its title instead of laying it out. */
 export function hintRow(text, cls = '') {
-  return el('div', { class: 'row hint' + (cls ? ' ' + cls : '') }, [el('span', { text })]);
+  const d = el('div', { class: 'row hint' + (cls ? ' ' + cls : ''), hidden: true }, [el('span', { text })]);
+  d.dataset.tip = text;
+  return d;
 }

@@ -32,8 +32,8 @@
 //      nearest point on the stroke's spine (3D, in the tangent plane of the stroke) -> (across, s)
 //      stroke coordinates -> ribbon(): pressed-in start, taper-out tail, bristle streaks that are a
 //      function of the across-coordinate only (continuous along the stroke), paint load that runs
-//      out towards the tail (dry-brush skips let the layer beneath show), darker thick edge ridges,
-//      impasto light side. Strokes composite in order in a Kubelka-Munk-ish K/S space. Colour is
+//      out towards the tail (dry-brush skips let the layer beneath show), darker thick edge ridges.
+//      Strokes composite in order in a Kubelka-Munk-ish K/S space. Colour is
 //      picked up at the stroke's start and dragged along (fading into the local colour towards the
 //      tail by `bleed`), so strokes crossing a part boundary smear one colour into the other.
 //      Layers: underpainting (broad thin strokes) -> main strokes -> optional round dabs.
@@ -53,8 +53,20 @@
 //      switches at a dithered 0.5, density / size changes by accept-reject of candidate seeds), per-TEXEL
 //      options are lerped per texel, and `tint` pulls the base colour toward the tint before strokes pick it up.
 //   9. Relief: every stroke / dab / touch-up composites a thickness profile (ribbon(..., wantH)) into a height
-//      field (later strokes partly bury earlier ones); missed spots show a faint micro texture. Converted to a
-//      tangent-space normal map with the height gradient taken in world space (paintNormal.js), then dilated.
+//      field (later strokes partly bury earlier ones); missed spots show a faint micro texture. With
+//      normalSoftness > 0 the field is blurred (separable Gaussian inside each UV chart, see softenRelief), then
+//      converted to a tangent-space normal map with the height gradient taken in world space (paintNormal.js),
+//      then dilated. paintMeta.relief keeps the raw field (touch-ups add to it), paintMeta.reliefSoft the blurred one.
+//  10. Brush tips (paintStroke.js ribbon): `brush` picks the footprint (flat / round / fan / bristle / blob);
+//      alpha, value and relief all come from the same per-shape masks. brushRoundness shapes the caps,
+//      brushAngle turns the tip (narrower by cos, ends cut on the slant). Stored per stroke (SD 16-18), so rules
+//      and part overrides can change them; touch-ups use the Thing's brush (paintMeta.brush).
+//  11. Smear (wet-on-wet, smear > 0; per stroke, SD 19): a pre-pass in stroke order samples the colour under
+//      each smearing stroke at stations along its spine (base layer + all EARLIER strokes, their own smear
+//      included, evaluated like a texel) into a running reservoir; per texel the stroke lays down
+//      mix(own colour, reservoir one station upstream, smear * 0.9) in K/S space, so the paint underneath is
+//      pulled forward along the stroke and fades as the reservoir takes on the new colours (smearCarry).
+//      Deterministic; ~+10-15% bake time at smear > 0, nothing at 0. Touch-ups do not smear.
 //   AO colour: with ao.intoTexture, mesh.aoColor (linear RGB multiplier per vertex) is multiplied per channel
 //      when present; otherwise grey mesh.ao as before.
 //
@@ -62,8 +74,17 @@
 //   strokeLength    null    stroke length in metres along the surface. null = auto: ~28% of the bounds
 //                           diagonal (a 1 m chair gets ~0.4 m strokes). On separate small meshes a stroke
 //                           is capped at 1.5x that mesh's diagonal (it would just circle round it).
+//   strokeLengthVariation 0.5  0..1 spread of the per-stroke length multiplier: variationRange(v) =
+//                           [1 - v/2, 1 + v/2] up to 0.5 (0.5 = 0.75..1.25), then widening to 0.25..3 at 1.
+//                           The stroke count divides by the mean multiplier, so coverage stays the same.
 //   strokeWidth     null    brush width in metres. null = auto: ~3% of the bounds diagonal (at least ~7
 //                           texels), and never more than half the stroke length.
+//   strokeWidthVariation 0.3  the same for the width (0.3 = 0.85..1.15).
+//                           (legacy strokeLengthMin/Max, strokeWidthMin/Max without a variation key are
+//                           honoured as exact ranges; the editor converts them to the nearest variation)
+//   brush           'flat'  brush tip: 'flat' | 'round' | 'fan' | 'bristle' | 'blob' (BRUSH_SHAPES)
+//   brushRoundness  0.35    0 = square-cut stroke ends, 0.35 = the classic blunt flat-brush ends, 1 = round caps
+//   brushAngle      0       -75..75 degrees the tip is turned from square-on to the stroke direction
 //   strokeCurve     0.35    0 = straight-ish geodesics that follow the guide, 1 = swirly, wavering strokes
 //   strokeDirection 'auto'  'auto' | 'along' | 'around' | 'vertical' | 'horizontal' | 'random' (relative
 //                           to each part's long axis / world up)
@@ -78,6 +99,7 @@
 //   saturation      1.0     global saturation multiplier
 //   bleed           0.5     0..1 how far strokes drag their starting colour along (smear over part boundaries)
 //   pickup          0.12    0..1 chance a stroke picks up part.color2 or a neighbouring part's colour
+//   smear           0       0..1 wet-on-wet: strokes drag the paint underneath along their direction (see 11.)
 //   flow            0.35    0..1 how much the stroke guide meanders away from the part's axis
 //   cavity          0.5     0..1 cavity darkening + convex edge lightening
 //   grime           0.3     0..1 darker, warmer dirt towards the ground (lowest y) and in cavities
@@ -87,30 +109,33 @@
 //   missed          0.25    0..1 amount of missed spots where the undercoat shows through
 //   speckle         0.15    0..1 density of tiny flecks
 //   dabs            0.15    0..1 density of small round dabs of varied colour on top
-//   impasto         0.5     0..1 paint-thickness ridge shading along stroke edges
 //   normalStrength  0.6     0..2 strength of the brush-stroke normal map; 0 = no normal map
-// (legacy: `strokeSize` is accepted as an alias of strokeLength.)
+//   normalSoftness  0       0..1 blur of the relief before the normals (sigma = softness * 0.3 main half width)
+// (legacy: `strokeSize` is accepted as an alias of strokeLength; a removed `impasto` key is ignored.)
+// Paint rules / part overrides can set every key per stroke or per texel (paintRules.js STROKE_KEYS / TEXEL_KEYS).
 // PAINT_CONTROLS gives suggested slider ranges / choices for the editor.
 
 import { RNG, noise3, fbm3 } from '../core/rng.js';
 import { hexToRgb, srgbToLinear, linearToSrgb, rgbToHsl, hslToRgb } from '../core/color.js';
 import { composeMatrix } from '../core/transform.js';
 import { PointGrid, BoxGrid, hashCell } from './spatial.js';
-import { buildSurfaceGraph, traceSurfacePath, baryOf, ribbon, RIB, SEGF, h1, n1, smoothstep } from './paintStroke.js';
-import { PAINT_RULE_DRIVERS, DEFAULT_PAINT_RULE, PAINT_RULE_EXAMPLES, normalizeRules, ruleWeight, ruleClasses, computeDriverFields } from './paintRules.js';
+import { buildSurfaceGraph, traceSurfacePath, baryOf, ribbon, RIB, SEGF, h1, n1, smoothstep, BRUSH_SHAPES, ROUND0, MAX_BRUSH_ANGLE } from './paintStroke.js';
+import { PAINT_RULE_DRIVERS, DEFAULT_PAINT_RULE, PAINT_RULE_EXAMPLES, normalizeRules, normalizePartOverrides, partField, ruleWeight, ruleClasses, computeDriverFields,
+  variationRange, variationFromRange, LEGACY_RANGE_KEYS } from './paintRules.js';
 import { prepareNormalData, normalsRect, dilateData } from './paintNormal.js';
 
-export { PAINT_RULE_DRIVERS, DEFAULT_PAINT_RULE, PAINT_RULE_EXAMPLES };
+export { PAINT_RULE_DRIVERS, DEFAULT_PAINT_RULE, PAINT_RULE_EXAMPLES, BRUSH_SHAPES, variationRange, variationFromRange };
 
 export const STROKE_DIRECTIONS = Object.freeze(['auto', 'along', 'around', 'vertical', 'horizontal', 'random']);
 
 export const DEFAULT_PAINT = Object.freeze({
   strokeLength: null,
-  strokeLengthMin: 0.75,
-  strokeLengthMax: 1.25,
+  strokeLengthVariation: 0.5,
   strokeWidth: null,
-  strokeWidthMin: 0.85,
-  strokeWidthMax: 1.15,
+  strokeWidthVariation: 0.3,
+  brush: 'flat',
+  brushRoundness: ROUND0,
+  brushAngle: 0,
   strokeCurve: 0.35,
   strokeDirection: 'auto',
   strokeTaper: 0.6,
@@ -124,6 +149,7 @@ export const DEFAULT_PAINT = Object.freeze({
   saturation: 1.0,
   bleed: 0.5,
   pickup: 0.12,
+  smear: 0,
   flow: 0.35,
   cavity: 0.5,
   grime: 0.3,
@@ -132,18 +158,19 @@ export const DEFAULT_PAINT = Object.freeze({
   missed: 0.25,
   speckle: 0.15,
   dabs: 0.15,
-  impasto: 0.5,
   normalStrength: 0.6,
+  normalSoftness: 0,
 });
 
 /** suggested editor controls (DEFAULT_PAINT stays a flat object of plain values) */
 export const PAINT_CONTROLS = Object.freeze({
   strokeLength: { min: 0.01, max: 2, step: 0.01, unit: 'm', auto: true },
-  strokeLengthMin: { min: 0.05, max: 1, step: 0.01 },
-  strokeLengthMax: { min: 1, max: 4, step: 0.05 },
+  strokeLengthVariation: { min: 0, max: 1, step: 0.01 },
   strokeWidth: { min: 0.002, max: 0.2, step: 0.001, unit: 'm', auto: true },
-  strokeWidthMin: { min: 0.1, max: 1, step: 0.01 },
-  strokeWidthMax: { min: 1, max: 3, step: 0.05 },
+  strokeWidthVariation: { min: 0, max: 1, step: 0.01 },
+  brush: { options: BRUSH_SHAPES },
+  brushRoundness: { min: 0, max: 1, step: 0.01 },
+  brushAngle: { min: -MAX_BRUSH_ANGLE, max: MAX_BRUSH_ANGLE, step: 1 },
   strokeCurve: { min: 0, max: 1, step: 0.01 },
   strokeDirection: { options: STROKE_DIRECTIONS },
   strokeTaper: { min: 0, max: 1, step: 0.01 },
@@ -151,7 +178,9 @@ export const PAINT_CONTROLS = Object.freeze({
   strokeDensity: { min: 0.3, max: 8, step: 0.1 },
   underpainting: { min: 0, max: 1, step: 0.01 },
   dabs: { min: 0, max: 1, step: 0.01 },
+  smear: { min: 0, max: 1, step: 0.01 },
   normalStrength: { min: 0, max: 2, step: 0.01 },
+  normalSoftness: { min: 0, max: 1, step: 0.01 },
 });
 
 const MAX_STROKES = 120000;
@@ -160,7 +189,10 @@ const W_MARGIN = 1.3;   // segment reach across, in half widths
 const H_TOL = 0.7;      // reach off the stroke's tangent plane, in half widths
 
 // touch-up brush defaults (used when neither options.paint nor image.paintMeta say otherwise)
-const TOUCH_BRUSH = Object.freeze({ taper: 0.3, dry: 0.2, contrast: 0.6, impasto: 0.5 });
+const TOUCH_BRUSH = Object.freeze({ taper: 0.3, dry: 0.2, contrast: 0.6, shape: 0, round: ROUND0, angle: 0 });
+/** the touch-up brush for resolved options: the Thing's tip shape, softened taper / dryness */
+const touchBrush = (o) => ({ taper: TOUCH_BRUSH.taper * (0.5 + o.strokeTaper), dry: TOUCH_BRUSH.dry * (0.5 + o.dryBrush), contrast: o.strokeContrast,
+  shape: Math.max(0, BRUSH_SHAPES.indexOf(o.brush)), round: o.brushRoundness, angle: o.brushAngle * Math.PI / 180 });
 
 // ---------------------------------------------------------------- pigment mixing (K/S space)
 
@@ -225,6 +257,8 @@ function hashString(str) {
 
 // ---------------------------------------------------------------- options
 
+const finite = (v) => v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v));
+
 function resolveOptions(thing) {
   const settings = (thing && thing.settings && thing.settings.paint) || {};
   const o = { ...DEFAULT_PAINT };
@@ -232,15 +266,26 @@ function resolveOptions(thing) {
     const v = settings[k];
     if (k === 'undercoat') { o.undercoat = typeof v === 'string' && /^#?[0-9a-f]{3}([0-9a-f]{3})?$/i.test(v) ? v : null; continue; }
     if (k === 'strokeDirection') { o.strokeDirection = STROKE_DIRECTIONS.includes(v) ? v : 'auto'; continue; }
+    if (k === 'brush') { o.brush = BRUSH_SHAPES.includes(v) ? v : 'flat'; continue; }
+    if (k === 'brushAngle') { if (finite(v)) o.brushAngle = Math.min(MAX_BRUSH_ANGLE, Math.max(-MAX_BRUSH_ANGLE, Number(v))); continue; }
     if (k === 'strokeLength' || k === 'strokeWidth') { o[k] = Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null; continue; }
-    if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v))) o[k] = Math.max(0, Number(v));
+    if (finite(v)) o[k] = Math.max(0, Number(v));
   }
   if (o.strokeLength === null && Number(settings.strokeSize) > 0 && Number.isFinite(Number(settings.strokeSize))) o.strokeLength = Number(settings.strokeSize);
-  for (const k of ['strokeCurve', 'strokeTaper', 'dryBrush', 'underpainting', 'bleed']) o[k] = Math.min(1, o[k]);
+  for (const k of ['strokeCurve', 'strokeTaper', 'dryBrush', 'underpainting', 'bleed', 'smear', 'strokeLengthVariation', 'strokeWidthVariation',
+    'brushRoundness', 'normalSoftness']) o[k] = Math.min(1, o[k]);
   o.normalStrength = Math.min(2, o.normalStrength);
-  // each stroke's length / width is the base value times a random factor in [min, max]
-  o.strokeLengthMin = Math.min(1, Math.max(0.05, o.strokeLengthMin)); o.strokeLengthMax = Math.min(4, Math.max(1, o.strokeLengthMax));
-  o.strokeWidthMin = Math.min(1, Math.max(0.1, o.strokeWidthMin)); o.strokeWidthMax = Math.min(3, Math.max(1, o.strokeWidthMax));
+  // each stroke's length / width is the base value times a random factor in [min, max] = variationRange(variation).
+  // Legacy documents with strokeLengthMin/Max, strokeWidthMin/Max (and no variation) keep their exact ranges.
+  const legacy = (vk, lo, hi) => {
+    const L = LEGACY_RANGE_KEYS[vk];
+    if (finite(settings[vk]) || !(finite(settings[L.min]) || finite(settings[L.max]))) return variationRange(o[vk]);
+    const r = [Math.min(1, Math.max(lo, finite(settings[L.min]) ? Number(settings[L.min]) : L.dmin)), Math.min(hi, Math.max(1, finite(settings[L.max]) ? Number(settings[L.max]) : L.dmax))];
+    o[vk] = variationFromRange(r[0], r[1]);   // the base value paint rules blend from
+    return r;
+  };
+  o.lenRange = legacy('strokeLengthVariation', 0.05, 4);
+  o.widRange = legacy('strokeWidthVariation', 0.1, 3);
   return o;
 }
 
@@ -253,11 +298,13 @@ const deriveUnder = (lin) => { const [h, s, l] = rgbToHsl(toSrgb(lin)); return t
  * scratch weights, tint colours and (with tint rules) per-vertex tinted base colours `colT`.
  */
 function buildRuleState(G, thing, o, seeds, curv, bnd) {
-  const rules = normalizeRules(thing, STROKE_DIRECTIONS);
+  // the Thing's rules first, then each part's own override (so a part's override wins on that part)
+  const present = new Set(G.part);
+  const rules = [...normalizeRules(thing, STROKE_DIRECTIONS), ...normalizePartOverrides(thing, STROKE_DIRECTIONS).filter((r) => present.has(r.partIndex))];
   if (!rules.length) return null;
-  const need = new Set(rules.map((r) => r.driver));
+  const need = new Set(rules.filter((r) => r.driver !== 'part').map((r) => r.driver));
   const F = computeDriverFields(G, curv, { diag: bnd.diag, bmin: bnd.bmin, bmax: bnd.bmax, seed: ((seeds[0] ^ 0x2545f491) >>> 0) || 1, need });
-  const RS = { rules, drv: rules.map((r) => F[r.driver]), cls: ruleClasses(rules), w: new Float64Array(rules.length), colT: null };
+  const RS = { rules, drv: rules.map((r) => (r.driver === 'part' ? partField(G.part, r.partIndex) : F[r.driver])), cls: ruleClasses(rules), w: new Float64Array(rules.length), colT: null };
   for (const r of rules) {
     r.tintLin = r.tint ? toLin(hexToRgb(r.tint)) : null;
     r.tintUK = r.tint ? deriveUnder(r.tintLin).map(ksOf) : null;
@@ -532,9 +579,13 @@ function bounds(G) {
  * Generate every procedural stroke: traced paths + per-stroke paint parameters.
  * -> { SD (per-stroke floats, STR each), NS, segs (Float32Array SEGF each), NG, L, W, dens, ... }
  */
-const STR = 16;
+const STR = 20;
 // stroke layout: 0 halfW, 1 len, 2 alpha, 3-5 linear start colour (jittered), 6-8 jitter ratio (linear), 9 seed,
-//                10 dry, 11 contrast, 12 kind (0 under, 1 main, 2 dab), 13 drag, 14 taper, 15 hTol
+//                10 dry, 11 contrast, 12 kind (0 under, 1 main, 2 dab), 13 drag, 14 taper, 15 hTol,
+//                16 brush shape (index into BRUSH_SHAPES), 17 brushRoundness, 18 brushAngle (radians), 19 smear
+
+/** mean of the per-stroke size multipliers (length range x width range) */
+const sizeFactor = (lr, wr) => ((lr[0] + lr[1]) / 2) * ((wr[0] + wr[1]) / 2);
 
 function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinity, RS = null) {
   const { diag } = bounds(G);
@@ -563,9 +614,9 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
   }
   W = Math.max(W, 1.5 / dens, 1e-5);
   L = Math.max(L, 1e-4);
-  // mean stroke area relative to L x W (1 at the default ranges): keeps coverage constant when
-  // the length / width ranges are widened
-  const sizeF = ((o.strokeLengthMin + o.strokeLengthMax) / 2) * ((o.strokeWidthMin + o.strokeWidthMax) / 2);
+  // mean stroke area relative to L x W (1 up to variation 0.5): keeps coverage constant when
+  // the length / width variation widens the ranges
+  const sizeF = sizeFactor(o.lenRange, o.widRange);
   let nMain = Math.round((o.strokeDensity * worldArea) / (L * W * sizeF));
   nMain = Math.max(8, Math.min(nMain, MAX_STROKES));
   // too many tiny strokes for the budget: make them bigger instead of leaving gaps
@@ -647,13 +698,13 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
     return { n, col, pid };
   };
 
-  const lightDir = [-0.45, 0.8, 0.4];
-  { const l = Math.hypot(...lightDir); for (let k = 0; k < 3; k++) lightDir[k] /= l; }
-
   // per-stroke options (constant without paint rules)
+  const baseShape = Math.max(0, BRUSH_SHAPES.indexOf(o.brush));
   const baseSO = { L, W, hw, mode: baseMode, curve, flow: o.flow, taper: o.strokeTaper, dry: o.dryBrush, contrast: o.strokeContrast,
     hueJ: o.hueJitter, valJ: o.valueJitter, satJ: o.satJitter, bleed: o.bleed, pickup: o.pickup,
-    dens: o.strokeDensity, under: o.underpainting, dabs: o.dabs };
+    dens: o.strokeDensity, under: o.underpainting, dabs: o.dabs,
+    lenVar: o.strokeLengthVariation, widVar: o.strokeWidthVariation, lenR: o.lenRange, widR: o.widRange, sizeF,
+    shape: baseShape, round: o.brushRoundness, angle: o.brushAngle, smear: o.smear };
   const ruleSO = { ...baseSO };
   const autoW = !(o.strokeWidth > 0);
   const minW = Math.max(1.5 / dens, 1e-5);
@@ -662,7 +713,7 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
     const R = RS.rules, w = RS.w;
     const so = ruleSO;
     Object.assign(so, baseSO);
-    let dirW = -1, dir = null;
+    let dir = null, brush = null;
     for (let r = 0; r < R.length; r++) {
       const wr = w[r];
       if (!(wr > 0)) continue;
@@ -682,13 +733,26 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
       if (nm.strokeDensity !== undefined) so.dens += (nm.strokeDensity - so.dens) * wr;
       if (nm.underpainting !== undefined) so.under += (nm.underpainting - so.under) * wr;
       if (nm.dabs !== undefined) so.dabs += (nm.dabs - so.dabs) * wr;
+      if (nm.strokeLengthVariation !== undefined) so.lenVar += (nm.strokeLengthVariation - so.lenVar) * wr;
+      if (nm.strokeWidthVariation !== undefined) so.widVar += (nm.strokeWidthVariation - so.widVar) * wr;
+      if (nm.brushRoundness !== undefined) so.round += (nm.brushRoundness - so.round) * wr;
+      if (nm.brushAngle !== undefined) so.angle += (nm.brushAngle - so.angle) * wr;
+      if (nm.smear !== undefined) so.smear += (nm.smear - so.smear) * wr;
       if (R[r].dir) {
         // enum: switch when the weight passes a per-stroke dithered threshold around 0.5 (organic border)
         const thr = 0.5 + (h1(i * 2654435 + r, seeds[11] ^ 0x3c6ef372) - 0.5) * 0.7;
-        if (wr > thr) { dir = R[r].dir; dirW = wr; }
+        if (wr > thr) dir = R[r].dir;
+      }
+      if (R[r].brush) {
+        const thr = 0.5 + (h1(i * 2654435 + r, seeds[11] ^ 0x7f4a7c15) - 0.5) * 0.7;
+        if (wr > thr) brush = R[r].brush;
       }
     }
     if (dir) so.mode = MODES[dir] ?? baseMode;
+    if (brush) so.shape = Math.max(0, BRUSH_SHAPES.indexOf(brush));
+    if (so.lenVar !== baseSO.lenVar) so.lenR = variationRange(so.lenVar);
+    if (so.widVar !== baseSO.widVar) so.widR = variationRange(so.widVar);
+    if (so.lenR !== baseSO.lenR || so.widR !== baseSO.widR) so.sizeF = sizeFactor(so.lenR, so.widR);
     so.L = Math.max(so.L, 1e-4);
     if (autoW) so.W = Math.min(so.W, so.L * 0.5);
     so.W = Math.max(so.W, minW);
@@ -709,7 +773,11 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
     const densMax = Math.max(...vals('strokeDensity', o.strokeDensity));
     underMax = Math.max(...vals('underpainting', o.underpainting));
     dabsMax = Math.max(...vals('dabs', o.dabs));
-    rateMain = densMax / (Lmin * Wmin * sizeF);
+    // the smallest mean size multiplier anywhere (variation only grows it above 0.5)
+    const varRules = RS.rules.some((r) => r.num.strokeLengthVariation !== undefined || r.num.strokeWidthVariation !== undefined);
+    const sizeFmin = !varRules ? sizeF : Math.min(sizeF, sizeFactor(variationRange(Math.min(...vals('strokeLengthVariation', o.strokeLengthVariation))),
+      variationRange(Math.min(...vals('strokeWidthVariation', o.strokeWidthVariation)))));
+    rateMain = densMax / (Lmin * Wmin * sizeFmin);
     nMainC = Math.max(8, Math.round(rateMain * worldArea));
     nUnderC = Math.round(nMainC * 0.35 * underMax);
     nDabsC = Math.round(nMainC * 0.3 * dabsMax);
@@ -723,8 +791,12 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
   const segList = [];      // flat numbers, SEGF per segment
   const paths = [];
   const srng = new RNG(seeds[1]);
-  const trace = { pts: [], nrm: [], s: [] };
-  const back = { pts: [], nrm: [], s: [] };
+  // smear needs the triangle under every spine sample (to sample the base colour at its stations)
+  const wantTri = o.smear > 0 || !!(RS && RS.cls.smear);
+  const segTriList = wantTri ? [] : null;
+  const trace = { pts: [], nrm: [], s: [], tri: wantTri ? [] : null };
+  const back = { pts: [], nrm: [], s: [], tri: wantTri ? [] : null };
+  let smearAny = false;
   let ns = 0;
   for (let i = 0; i < NC; i++) {
     const kind = i < nUnderC ? 0 : i < nUnderC + nMainC ? 1 : 2;
@@ -737,7 +809,7 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
       ruleWeightsBary(RS, ia, ib, ic, 1 - u - v, u, v);
       so = strokeOpts(i);
       if (densRules) {
-        const lr = so.dens / (so.L * so.W);
+        const lr = so.dens / (so.L * so.W * so.sizeF);
         const pAcc = kind === 1 ? lr / rateMain : kind === 0 ? (lr * so.under) / (rateMain * underMax) : (lr * so.dabs) / (rateMain * dabsMax);
         if (!(h1(i, seeds[11] ^ 0x51ed270b) < pAcc)) continue;
         if (ns >= NS) break;
@@ -753,7 +825,7 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
     const cross = kind === 1 && modeIdx === 0 && srng.chance(0.1);
     const sSeed = srng.int(1, 1 << 30);
     // size
-    let len = so.L * srng.range(o.strokeLengthMin, o.strokeLengthMax), hwi = so.hw * srng.range(o.strokeWidthMin, o.strokeWidthMax);
+    let len = so.L * srng.range(so.lenR[0], so.lenR[1]), hwi = so.hw * srng.range(so.widR[0], so.widR[1]);
     // a painter picks a smaller brush for thin, tightly curved bits (legs, rails, knobs):
     // keep the half width below ~0.6x the local radius of curvature (mean curvature H ~ 1/(2r))
     {
@@ -823,6 +895,7 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
     // trace backwards half, forwards half
     trace.pts.length = 0; trace.nrm.length = 0; trace.s.length = 0;
     back.pts.length = 0; back.nrm.length = 0; back.s.length = 0;
+    if (wantTri) { trace.tri.length = 0; back.tri.length = 0; }
     let tStart = t0;
     if (len > 0) {
       dirSign = -1;
@@ -832,10 +905,10 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
       if (tb >= 0) tStart = tb;
     }
     // combined path: reversed backward samples, then forward samples (skip the duplicate seed point)
-    const P = [], NN = [];
-    for (let k = back.s.length - 1; k >= 0; k--) { P.push(back.pts[k * 3], back.pts[k * 3 + 1], back.pts[k * 3 + 2]); NN.push(back.nrm[k * 3], back.nrm[k * 3 + 1], back.nrm[k * 3 + 2]); }
-    for (let k = back.s.length ? 1 : 0; k < trace.s.length; k++) { P.push(trace.pts[k * 3], trace.pts[k * 3 + 1], trace.pts[k * 3 + 2]); NN.push(trace.nrm[k * 3], trace.nrm[k * 3 + 1], trace.nrm[k * 3 + 2]); }
-    if (P.length === 0) { P.push(...p0); NN.push(...n); }
+    const P = [], NN = [], TT = wantTri ? [] : null;
+    for (let k = back.s.length - 1; k >= 0; k--) { P.push(back.pts[k * 3], back.pts[k * 3 + 1], back.pts[k * 3 + 2]); NN.push(back.nrm[k * 3], back.nrm[k * 3 + 1], back.nrm[k * 3 + 2]); if (TT) TT.push(back.tri[k]); }
+    for (let k = back.s.length ? 1 : 0; k < trace.s.length; k++) { P.push(trace.pts[k * 3], trace.pts[k * 3 + 1], trace.pts[k * 3 + 2]); NN.push(trace.nrm[k * 3], trace.nrm[k * 3 + 1], trace.nrm[k * 3 + 2]); if (TT) TT.push(trace.tri[k]); }
+    if (P.length === 0) { P.push(...p0); NN.push(...n); if (TT) TT.push(t0); }
     const np = P.length / 3;
     const arc = new Float64Array(np);
     for (let k = 1; k < np; k++) arc[k] = arc[k - 1] + Math.hypot(P[k * 3] - P[k * 3 - 3], P[k * 3 + 1] - P[k * 3 - 2], P[k * 3 + 2] - P[k * 3 - 1]);
@@ -892,26 +965,30 @@ function makeStrokes(G, o, seeds, S, curv, pathsOnly = false, maxPaths = Infinit
     SD[b + 13] = skind === 2 ? 1 : Math.min(1, 0.25 + 0.95 * so.bleed);
     SD[b + 14] = so.taper * srng.range(0.75, 1.15);
     SD[b + 15] = hwi * H_TOL;
+    SD[b + 16] = so.shape;
+    SD[b + 17] = so.round;
+    SD[b + 18] = so.angle * Math.PI / 180;
+    SD[b + 19] = skind === 2 ? 0 : so.smear;
+    if (SD[b + 19] > 0) smearAny = true;
     // segments
     if (skind === 2) {
-      segList.push(P[0], P[1], P[2], P[0], P[1], P[2], NN[0], NN[1], NN[2], 0, 0, ns, 3, 0);
+      segList.push(P[0], P[1], P[2], P[0], P[1], P[2], NN[0], NN[1], NN[2], 0, 0, ns, 3);
+      if (segTriList) segTriList.push(TT[0]);
     } else {
       for (let k = 0; k + 1 < np; k++) {
         let nx = NN[k * 3] + NN[k * 3 + 3], ny = NN[k * 3 + 1] + NN[k * 3 + 4], nz = NN[k * 3 + 2] + NN[k * 3 + 5];
         const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
-        const ex = P[k * 3 + 3] - P[k * 3], ey = P[k * 3 + 4] - P[k * 3 + 1], ez = P[k * 3 + 5] - P[k * 3 + 2];
-        let sx = ny * ez - nz * ey, sy = nz * ex - nx * ez, sz = nx * ey - ny * ex;
-        const sl = Math.hypot(sx, sy, sz) || 1; sx /= sl; sy /= sl; sz /= sl;
         const flags = (k === 0 ? 1 : 0) | (k + 2 === np ? 2 : 0);
         segList.push(P[k * 3], P[k * 3 + 1], P[k * 3 + 2], P[k * 3 + 3], P[k * 3 + 4], P[k * 3 + 5], nx, ny, nz,
-          arc[k], arc[k + 1], ns, flags, sx * lightDir[0] + sy * lightDir[1] + sz * lightDir[2]);
+          arc[k], arc[k + 1], ns, flags);
+        if (segTriList) segTriList.push(TT[k]);
       }
     }
     ns++;
   }
   if (pathsOnly) return { paths, L, W, step };
   const segs = Float32Array.from(segList);
-  return { SD, NS: ns, segs, NG: segs.length / SEGF, L, W, step, dens, diag, curv };
+  return { SD, NS: ns, segs, NG: segs.length / SEGF, L, W, step, dens, diag, curv, segTri: segTriList ? Int32Array.from(segTriList) : null, smearAny };
 }
 
 /** hash grid over segments (AABB = segment +- reach); bucket items stay in segment order.
@@ -954,7 +1031,7 @@ export function bakeTexture(meshes, thing, options = {}) {
   const N = S * S;
   const img = { width: S, height: S, data: new Uint8ClampedArray(N * 4) };
   const aoStrength = G.hasAO ? aoStrengthOf(thing) : 0;
-  const brush = { taper: TOUCH_BRUSH.taper * (0.5 + o.strokeTaper), dry: TOUCH_BRUSH.dry * (0.5 + o.dryBrush), contrast: o.strokeContrast, impasto: o.impasto };
+  const brush = touchBrush(o);
   img.paintMeta = { aoStrength, brush }; // read by paintTouchups (plain data: survives postMessage)
   if (G.T === 0) {
     for (let i = 0; i < N; i++) { img.data[i * 4] = 128; img.data[i * 4 + 1] = 128; img.data[i * 4 + 2] = 128; img.data[i * 4 + 3] = 255; }
@@ -995,16 +1072,20 @@ export function bakeTexture(meshes, thing, options = {}) {
   const wantN = o.normalStrength > 0 || !!(RS && RS.rules.some((r) => r.num.normalStrength > 0));
   const H = wantN ? new Float32Array(N) : null;
   const nstr = wantN && RS && RS.cls.normal ? new Float32Array(N) : null;
+  // relief softening: global, or per texel when rules vary it
+  const wantSoft = wantN && (o.normalSoftness > 0 || !!(RS && RS.cls.soft));
+  const nsoft = wantSoft && RS && RS.cls.soft ? new Float32Array(N) : null;
   RIB.tpm = dens;
   const ctx = {
     S, tri: R.tri, b1: R.b1, b2: R.b2, P: G.pos, NR: G.nrm, C: G.col, idx: G.idx, curv, VK, UK, baseMix: 0.8,
     SD, segs, segStroke: sgrid.segStroke, sph: sgrid.sph, gStart: sgrid.start, gItems: sgrid.items, cell: sgrid.cell, mask: sgrid.mask,
     outLin, filled, missFreq, speckFreq: dens / 2.2, hGround: Math.max(0.06, (yMax - yMin) * 0.22),
     grimeKS: toLin([0.24, 0.17, 0.11]).map(ksOf), speckThr: 0.9 - 0.1 * Math.min(1, o.speckle), seeds, dens, yMin, curvScale,
-    missed: o.missed, grime: o.grime, cavity: o.cavity, topLight: o.topLight, speckle: o.speckle, impasto: o.impasto,
+    missed: o.missed, grime: o.grime, cavity: o.cavity, topLight: o.topLight, speckle: o.speckle,
     AO: G.ao, aoStrength, AOC: G.aoc, RS, H, nstr, normalStrength: o.normalStrength, saturation: o.saturation,
-    hwG: ST.W / 2, undercoatFixed: !!undercoatLin,
+    hwG: ST.W / 2, undercoatFixed: !!undercoatLin, nsoft, normalSoftness: o.normalSoftness, carry: null,
   };
+  if (ST.smearAny) ctx.carry = smearCarry(ctx, G, ST);
   for (let y = 0; y < S; y++) shadeRow(ctx, y);
 
   // ---- encode sRGB into the (flipped) image, touch-ups, dilation
@@ -1028,7 +1109,16 @@ export function bakeTexture(meshes, thing, options = {}) {
   if (wantN) {
     const strength = nstr || o.normalStrength;
     const nm = { width: S, height: S, data: new Uint8ClampedArray(N * 4) };
-    normalsRect(G, R, normalDataFor(G, S), H, strength, S, nm.data);
+    const ND = normalDataFor(G, S);
+    let Hn = H;
+    if (wantSoft) {
+      const soft = { amount: nsoft || o.normalSoftness, sigma: softSigma(ST.W / 2, dens) };
+      Hn = new Float32Array(N);
+      softenRelief(H, chartIds(R.tri, ND.chart, S), S, soft, Hn);
+      img.paintMeta.soft = soft;               // { amount: number | Float32Array, sigma } (texels per unit softness)
+      img.paintMeta.reliefSoft = Hn;           // the softened relief the normals come from
+    }
+    normalsRect(G, R, ND, Hn, strength, S, nm.data);
     dilateData(nm.data, R.tri, S, NFLAT);
     img.normalMap = nm;
     img.paintMeta.relief = H;                 // texel-space relief height (m), rows y = v * S (unflipped)
@@ -1036,6 +1126,89 @@ export function bakeTexture(meshes, thing, options = {}) {
     img.paintMeta.texelsPerMetre = dens;
   }
   return img;
+}
+
+// ---------------------------------------------------------------- normal detail softness
+
+/** Gaussian sigma (texels) at normalSoftness 1: 0.3 of the main strokes' half width (at least 1 texel), so the
+ *  bristle grooves (period ~ a fifth of the half width) are gone and only the broad stroke mounds remain */
+const softSigma = (hw, dens) => Math.max(1, 0.3 * hw * dens);
+
+/** chart id per texel (-1 outside the charts) */
+function chartIds(tri, chart, S) {
+  const cid = new Int32Array(S * S);
+  for (let i = 0; i < cid.length; i++) cid[i] = tri[i] >= 0 ? chart[tri[i]] : -1;
+  return cid;
+}
+
+/** largest blur radius (texels) of a softening spec */
+function softReach(soft) {
+  const amt = soft.amount;
+  const amax = typeof amt === 'number' ? amt : amt.reduce((m, v) => (v > m ? v : m), 0);
+  return Math.ceil(2 * Math.round(amax * soft.sigma * 8) / 8);
+}
+
+const KERNELS = new Map();
+/** normalised-later Gaussian taps for sigma quantised to 1/8 texel: Float64Array(2R+1) */
+function kernelFor(q) {
+  let k = KERNELS.get(q);
+  if (!k) {
+    const sg = q / 8, R = Math.ceil(2 * sg);
+    k = new Float64Array(2 * R + 1);
+    for (let d = -R; d <= R; d++) k[d + R] = Math.exp(-(d * d) / (2 * sg * sg));
+    KERNELS.set(q, k);
+  }
+  return k;
+}
+
+/**
+ * Separable Gaussian blur of the relief height field inside each UV chart (taps in another chart or off the
+ * atlas are left out and the weights renormalised, so there is no bleeding across seams; the normals are
+ * taken from the softened field inside each chart exactly like before). Sigma per output texel =
+ * softness * soft.sigma (soft.amount: number or Float32Array per texel), quantised to 1/8 texel; < 1/4 texel
+ * keeps the raw height. Writes out[] over the rect [x0, x1] x [y0, y1] (clamped); every output texel is
+ * computed the same way whatever the rect, so a rect update matches a full pass exactly.
+ */
+function softenRelief(H, cid, S, soft, out, x0 = 0, y0 = 0, x1 = S - 1, y1 = S - 1) {
+  const amt = soft.amount, per = typeof amt !== 'number';
+  const qOf = (i) => Math.round((per ? amt[i] : amt) * soft.sigma * 8);
+  const RM = softReach(soft);
+  x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(S - 1, x1); y1 = Math.min(S - 1, y1);
+  if (x1 < x0 || y1 < y0) return;
+  // horizontal pass over the rows the vertical pass reads
+  const ty0 = Math.max(0, y0 - RM), ty1 = Math.min(S - 1, y1 + RM), TW = x1 - x0 + 1;
+  const tmp = new Float64Array((ty1 - ty0 + 1) * TW);
+  for (let y = ty0; y <= ty1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * S + x, ch = cid[i];
+      let v = H[i];
+      const q = ch < 0 ? 0 : qOf(i);
+      if (q >= 2) {
+        const k = kernelFor(q), R = (k.length - 1) >> 1;
+        let sw = 0, sv = 0;
+        for (let d = Math.max(-R, -x), de = Math.min(R, S - 1 - x); d <= de; d++) {
+          if (cid[i + d] !== ch) continue;
+          const wgt = k[d + R]; sw += wgt; sv += wgt * H[i + d];
+        }
+        v = sv / sw;
+      }
+      tmp[(y - ty0) * TW + (x - x0)] = v;
+    }
+  }
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * S + x, ch = cid[i];
+      const q = ch < 0 ? 0 : qOf(i);
+      if (q < 2) { out[i] = H[i]; continue; }
+      const k = kernelFor(q), R = (k.length - 1) >> 1;
+      let sw = 0, sv = 0;
+      for (let d = Math.max(-R, -y), de = Math.min(R, S - 1 - y); d <= de; d++) {
+        if (cid[i + d * S] !== ch) continue;
+        const wgt = k[d + R]; sw += wgt; sv += wgt * tmp[(y + d - ty0) * TW + (x - x0)];
+      }
+      out[i] = sv / sw;
+    }
+  }
 }
 
 const NFLAT = [128, 128, 255, 255];
@@ -1061,8 +1234,8 @@ export const RELIEF_K = 0.11;    // relief height per unit of ribbon thickness, 
 
 function shadeRow(ctx, y) {
   const { S, tri, b1, b2, P, NR, C, idx, curv, VK, UK, baseMix, SD, segs, segStroke, sph, gStart, gItems, cell, mask, outLin, filled,
-    missFreq, speckFreq, hGround, grimeKS, speckThr, seeds, dens, yMin, curvScale, missed, grime, cavity, topLight, speckle, impasto, AO, aoStrength,
-    AOC, RS, H, nstr, normalStrength, saturation, hwG, undercoatFixed } = ctx;
+    missFreq, speckFreq, hGround, grimeKS, speckThr, seeds, dens, yMin, curvScale, missed, grime, cavity, topLight, speckle, AO, aoStrength,
+    AOC, RS, H, nstr, normalStrength, saturation, hwG, undercoatFixed, nsoft, normalSoftness, carry } = ctx;
   const invCell = 1 / cell;
   const seed5 = seeds[5], seed6 = seeds[6], seed7 = seeds[7], seed8 = seeds[8], seed9 = seeds[9], seed10 = seeds[10];
   const wantH = !!H;
@@ -1092,8 +1265,8 @@ function shadeRow(ctx, y) {
     let lc2 = C[a * 3 + 2] * w + C[b * 3 + 2] * u + C[c * 3 + 2] * v;
 
     // per-texel options (paint rules blend them by the interpolated driver value)
-    let tMissed = missed, tGrime = grime, tCavity = cavity, tTop = topLight, tSpeckle = speckle, tImpasto = impasto, tSpeckThr = speckThr;
-    let tSat = saturation, tNormal = normalStrength;
+    let tMissed = missed, tGrime = grime, tCavity = cavity, tTop = topLight, tSpeckle = speckle, tSpeckThr = speckThr;
+    let tSat = saturation, tNormal = normalStrength, tSoft = normalSoftness;
     if (texelRules && ruleWeightsBary(RS, a, b, c, w, u, v)) {
       const R = RS.rules, wt = RS.w;
       for (let r = 0; r < R.length; r++) {
@@ -1116,12 +1289,13 @@ function shadeRow(ctx, y) {
         if (nm.cavity !== undefined) tCavity += (nm.cavity - tCavity) * wr;
         if (nm.topLight !== undefined) tTop += (nm.topLight - tTop) * wr;
         if (nm.speckle !== undefined) { tSpeckle += (nm.speckle - tSpeckle) * wr; tSpeckThr = 0.9 - 0.1 * Math.min(1, tSpeckle); }
-        if (nm.impasto !== undefined) tImpasto += (nm.impasto - tImpasto) * wr;
         if (nm.saturation !== undefined) tSat += (nm.saturation - tSat) * wr;
         if (nm.normalStrength !== undefined) tNormal += (nm.normalStrength - tNormal) * wr;
+        if (nm.normalSoftness !== undefined) tSoft += (nm.normalSoftness - tSoft) * wr;
       }
     }
     if (nstr) nstr[ti] = tNormal;
+    if (nsoft) nsoft[ti] = tSoft;
 
     // underlayer: base colour thinned over the undercoat (shows in gaps between strokes)
     let k0 = v0 * baseMix + u0 * (1 - baseMix);
@@ -1133,7 +1307,7 @@ function shadeRow(ctx, y) {
     // ---- strokes: per stroke the nearest spine point, composited in stroke order
     {
       const bk = hashCell(Math.floor(px * invCell), Math.floor(py * invCell), Math.floor(pz * invCell)) & mask;
-      let cur = -1, bestD = Infinity, bAcross = 0, bS = 0, bLight = 0, bNd = 0;
+      let cur = -1, bestD = Infinity, bAcross = 0, bS = 0, bNd = 0;
       for (let j = gStart[bk], je = gStart[bk + 1]; j <= je; j++) {
         let g = -1;
         if (j < je) {
@@ -1147,7 +1321,7 @@ function shadeRow(ctx, y) {
             // composite stroke `cur`
             const sb = cur * STR;
             const len = SD[sb + 1];
-            const al0 = ribbon(bAcross, bS, len, SD[sb], SD[sb + 9], SD[sb + 14], SD[sb + 10], SD[sb + 11], tImpasto, bLight, wantH);
+            const al0 = ribbon(bAcross, bS, len, SD[sb], SD[sb + 9], SD[sb + 14], SD[sb + 10], SD[sb + 11], wantH, SD[sb + 16], SD[sb + 17], SD[sb + 18]);
             const opac = SD[sb + 2] * smoothstep(0.2, 0.5, bNd);
             const alpha = al0 * opac;
             if (wantH) {
@@ -1158,9 +1332,15 @@ function shadeRow(ctx, y) {
               const tt = len > 0 ? Math.min(1, Math.max(0, bS / len)) : 0;
               const drag = SD[sb + 13] * (1 - 0.65 * tt);
               // paint picked up at the start, thinning into the local colour towards the tail (linear light)
-              const c0 = ksOf(lc0 * SD[sb + 6] + (SD[sb + 3] - lc0 * SD[sb + 6]) * drag);
-              const c1 = ksOf(lc1 * SD[sb + 7] + (SD[sb + 4] - lc1 * SD[sb + 7]) * drag);
-              const c2 = ksOf(lc2 * SD[sb + 8] + (SD[sb + 5] - lc2 * SD[sb + 8]) * drag);
+              let c0 = ksOf(lc0 * SD[sb + 6] + (SD[sb + 3] - lc0 * SD[sb + 6]) * drag);
+              let c1 = ksOf(lc1 * SD[sb + 7] + (SD[sb + 4] - lc1 * SD[sb + 7]) * drag);
+              let c2 = ksOf(lc2 * SD[sb + 8] + (SD[sb + 5] - lc2 * SD[sb + 8]) * drag);
+              if (carry && carry.off[cur] >= 0) {
+                // smear: mix in the paint this stroke dragged from upstream along its path
+                carriedAt(carry, cur, bS, len);
+                const m = SD[sb + 19] * SMEAR_MIX;
+                c0 += (CAR[0] - c0) * m; c1 += (CAR[1] - c1) * m; c2 += (CAR[2] - c2) * m;
+              }
               k0 += (c0 - k0) * alpha; k1 += (c1 - k1) * alpha; k2 += (c2 - k2) * alpha;
               val += (RIB.vm - val) * alpha;
             }
@@ -1196,7 +1376,7 @@ function shadeRow(ctx, y) {
         const dist = Math.sqrt(d2);
         bestD = d2; bAcross = sgn < 0 ? -dist : dist; bS = segs[gb + 9] + (segs[gb + 10] - segs[gb + 9]) * tp;
         if (l2 <= 1e-20) bS = 0;
-        bLight = segs[gb + 13]; bNd = nd;
+        bNd = nd;
       }
     }
 
@@ -1258,6 +1438,149 @@ function shadeRow(ctx, y) {
     outLin[ti * 3] = r * val; outLin[ti * 3 + 1] = gg * val; outLin[ti * 3 + 2] = bl * val;
     filled[ti] = 1;
   }
+}
+
+// ---------------------------------------------------------------- smear (wet-on-wet)
+
+const SMEAR_MIX = 0.9;   // share of the carried paint in what a stroke lays down at smear 1
+const SMEAR_MAXST = 16;  // stations per stroke at most
+const CAR = new Float64Array(3), UND = new Float64Array(3), BC = [0, 0];
+
+/**
+ * Smear pre-pass. Each smearing stroke gets a carried-colour profile along its spine: at n stations
+ * (about every 1.5 half widths, 3..16) the colour underneath (base layer + every EARLIER stroke, each of
+ * those with its own smear already applied, evaluated at the station point exactly like a texel) is mixed
+ * into a running reservoir, R_0 = U_0, R_j = R_j-1 + (U_j - R_j-1) * pick, pick = 1 - exp(-station spacing /
+ * (len * (0.25 + 0.35 smear))). Strokes are processed in paint order, so the tables of earlier strokes exist
+ * when a later stroke samples them. -> { off: Int32Array(NS) (-1 = no smear), cnt, tab: Float32Array (K/S
+ * triples) }. shadeRow then mixes the reservoir from one station BEHIND the texel (upstream) into the stroke's
+ * colour by smear * SMEAR_MIX, so colour is pulled forward along the stroke direction.
+ */
+function smearCarry(ctx, G, ST) {
+  const { SD, segs, NS, NG, segTri } = ST;
+  const segStart = new Int32Array(NS + 1);
+  for (let g = 0; g < NG; g++) segStart[(segs[g * SEGF + 11] | 0) + 1]++;
+  for (let k = 0; k < NS; k++) segStart[k + 1] += segStart[k];
+  const off = new Int32Array(NS).fill(-1), cnt = new Uint8Array(NS);
+  let total = 0;
+  for (let k = 0; k < NS; k++) {
+    const b = k * STR, len = SD[b + 1];
+    if (!(SD[b + 19] > 0) || !(len > 0)) continue;
+    const n = Math.max(3, Math.min(SMEAR_MAXST, Math.round(len / (1.5 * SD[b])) + 1));
+    off[k] = total; cnt[k] = n; total += n;
+  }
+  const carry = { off, cnt, tab: new Float32Array(total * 3) };
+  const { idx } = G;
+  for (let k = 0; k < NS; k++) {
+    if (off[k] < 0) continue;
+    const b = k * STR, len = SD[b + 1], n = cnt[k], dl = len / (n - 1);
+    const pick = 1 - Math.exp(-dl / (len * (0.25 + 0.35 * Math.min(1, SD[b + 19]))));
+    let g = segStart[k];
+    const ge = segStart[k + 1];
+    let r0 = 0, r1 = 0, r2 = 0;
+    for (let j = 0; j < n; j++) {
+      const sj = Math.min(len, j * dl);
+      while (g < ge - 1 && segs[g * SEGF + 10] < sj) g++;
+      const gb = g * SEGF, s0 = segs[gb + 9], s1 = segs[gb + 10];
+      const f = s1 > s0 ? Math.min(1, Math.max(0, (sj - s0) / (s1 - s0))) : 0;
+      const px = segs[gb] + (segs[gb + 3] - segs[gb]) * f, py = segs[gb + 1] + (segs[gb + 4] - segs[gb + 1]) * f, pz = segs[gb + 2] + (segs[gb + 5] - segs[gb + 2]) * f;
+      const t = segTri[g];
+      baryOf(G, t, px, py, pz, BC);
+      let u = Math.max(0, BC[0]), v = Math.max(0, BC[1]);
+      if (u + v > 1) { const sc = 1 / (u + v); u *= sc; v *= sc; }
+      evalUnder(ctx, px, py, pz, segs[gb + 6], segs[gb + 7], segs[gb + 8], idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2], 1 - u - v, u, v, k, carry);
+      if (j === 0) { r0 = UND[0]; r1 = UND[1]; r2 = UND[2]; }
+      else { r0 += (UND[0] - r0) * pick; r1 += (UND[1] - r1) * pick; r2 += (UND[2] - r2) * pick; }
+      const o = (off[k] + j) * 3;
+      carry.tab[o] = r0; carry.tab[o + 1] = r1; carry.tab[o + 2] = r2;
+    }
+  }
+  return carry;
+}
+
+/** stroke k's reservoir one station upstream of arc length s -> CAR (K/S) */
+function carriedAt(carry, k, s, len) {
+  const n = carry.cnt[k], dl = len / (n - 1);
+  let x = s / dl - 1;
+  if (!(x > 0)) x = 0; else if (x > n - 1) x = n - 1;
+  const j = Math.min(n - 2, Math.floor(x)), f = x - j, o = (carry.off[k] + j) * 3;
+  CAR[0] = carry.tab[o] + (carry.tab[o + 3] - carry.tab[o]) * f;
+  CAR[1] = carry.tab[o + 1] + (carry.tab[o + 4] - carry.tab[o + 1]) * f;
+  CAR[2] = carry.tab[o + 2] + (carry.tab[o + 5] - carry.tab[o + 2]) * f;
+}
+
+/** K/S colour of the paint at a surface point from the base layer and strokes < upTo (same compositing as
+ *  shadeRow, without relief, value and the per-texel effects) -> UND */
+function evalUnder(ctx, px, py, pz, nx, ny, nz, a, b, c, w, u, v, upTo, carry) {
+  const { C, VK, UK, baseMix, SD, segs, segStroke, sph, gStart, gItems, cell, mask } = ctx;
+  let k0 = (VK[a * 3] * w + VK[b * 3] * u + VK[c * 3] * v) * baseMix + (UK[a * 3] * w + UK[b * 3] * u + UK[c * 3] * v) * (1 - baseMix);
+  let k1 = (VK[a * 3 + 1] * w + VK[b * 3 + 1] * u + VK[c * 3 + 1] * v) * baseMix + (UK[a * 3 + 1] * w + UK[b * 3 + 1] * u + UK[c * 3 + 1] * v) * (1 - baseMix);
+  let k2 = (VK[a * 3 + 2] * w + VK[b * 3 + 2] * u + VK[c * 3 + 2] * v) * baseMix + (UK[a * 3 + 2] * w + UK[b * 3 + 2] * u + UK[c * 3 + 2] * v) * (1 - baseMix);
+  const lc0 = C[a * 3] * w + C[b * 3] * u + C[c * 3] * v, lc1 = C[a * 3 + 1] * w + C[b * 3 + 1] * u + C[c * 3 + 1] * v, lc2 = C[a * 3 + 2] * w + C[b * 3 + 2] * u + C[c * 3 + 2] * v;
+  const invCell = 1 / cell;
+  const bk = hashCell(Math.floor(px * invCell), Math.floor(py * invCell), Math.floor(pz * invCell)) & mask;
+  let cur = -1, bestD = Infinity, bAcross = 0, bS = 0, bNd = 0;
+  for (let j = gStart[bk], je = gStart[bk + 1]; j <= je; j++) {
+    let g = -1;
+    if (j < je) {
+      g = gItems[j];
+      if (segStroke[g] >= upTo) g = -1;
+      else {
+        const mx = px - sph[g * 4], my = py - sph[g * 4 + 1], mz = pz - sph[g * 4 + 2];
+        if (mx * mx + my * my + mz * mz > sph[g * 4 + 3]) continue;
+      }
+    }
+    const st = g >= 0 ? segStroke[g] : -2;
+    if (st !== cur) {
+      if (cur >= 0 && bestD < Infinity) {
+        const sb = cur * STR, len = SD[sb + 1];
+        const al0 = ribbon(bAcross, bS, len, SD[sb], SD[sb + 9], SD[sb + 14], SD[sb + 10], SD[sb + 11], false, SD[sb + 16], SD[sb + 17], SD[sb + 18]);
+        const alpha = al0 * SD[sb + 2] * smoothstep(0.2, 0.5, bNd);
+        if (alpha > 0.004) {
+          const tt = len > 0 ? Math.min(1, Math.max(0, bS / len)) : 0;
+          const drag = SD[sb + 13] * (1 - 0.65 * tt);
+          let c0 = ksOf(lc0 * SD[sb + 6] + (SD[sb + 3] - lc0 * SD[sb + 6]) * drag);
+          let c1 = ksOf(lc1 * SD[sb + 7] + (SD[sb + 4] - lc1 * SD[sb + 7]) * drag);
+          let c2 = ksOf(lc2 * SD[sb + 8] + (SD[sb + 5] - lc2 * SD[sb + 8]) * drag);
+          if (carry.off[cur] >= 0) {
+            carriedAt(carry, cur, bS, len);
+            const m = SD[sb + 19] * SMEAR_MIX;
+            c0 += (CAR[0] - c0) * m; c1 += (CAR[1] - c1) * m; c2 += (CAR[2] - c2) * m;
+          }
+          k0 += (c0 - k0) * alpha; k1 += (c1 - k1) * alpha; k2 += (c2 - k2) * alpha;
+        }
+      }
+      if (g < 0) break;
+      cur = st; bestD = Infinity;
+    }
+    const gb = g * SEGF, sb = st * STR, hw = SD[sb];
+    const ax = segs[gb], ay = segs[gb + 1], az = segs[gb + 2];
+    const dx = segs[gb + 3] - ax, dy = segs[gb + 4] - ay, dz = segs[gb + 5] - az;
+    const wx = px - ax, wy = py - ay, wz = pz - az;
+    const l2 = dx * dx + dy * dy + dz * dz;
+    let tp = l2 > 1e-20 ? (wx * dx + wy * dy + wz * dz) / l2 : 0;
+    const fl = segs[gb + 12];
+    if (tp < 0 && !(fl & 1)) tp = 0;
+    if (tp > 1 && !(fl & 2)) tp = 1;
+    const rx = wx - dx * tp, ry = wy - dy * tp, rz = wz - dz * tp;
+    const snx = segs[gb + 6], sny = segs[gb + 7], snz = segs[gb + 8];
+    const h = rx * snx + ry * sny + rz * snz;
+    const htol = SD[sb + 15];
+    if (h > htol || h < -htol) continue;
+    const qx = rx - snx * h, qy = ry - sny * h, qz = rz - snz * h;
+    const d2 = qx * qx + qy * qy + qz * qz;
+    const reach = hw * W_MARGIN;
+    if (d2 >= bestD || d2 > reach * reach) continue;
+    const nd = nx * snx + ny * sny + nz * snz;
+    if (nd < 0.2) continue;
+    const sxv = sny * dz - snz * dy, syv = snz * dx - snx * dz, szv = snx * dy - sny * dx;
+    const sgn = qx * sxv + qy * syv + qz * szv;
+    const dist = Math.sqrt(d2);
+    bestD = d2; bAcross = sgn < 0 ? -dist : dist; bS = segs[gb + 9] + (segs[gb + 10] - segs[gb + 9]) * tp;
+    if (l2 <= 1e-20) bS = 0;
+    bNd = nd;
+  }
+  UND[0] = k0; UND[1] = k1; UND[2] = k2;
 }
 
 // ---------------------------------------------------------------- dilation
@@ -1392,14 +1715,12 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
   const cache = getCacheFor(G);
   if (!cache.tgrid) cache.tgrid = triangleGrid(G);
   const wantH = !!H;
-  if (wantH) RIB.tpm = texelDensity(G, S);
+  RIB.tpm = texelDensity(G, S);   // the fan brush's track count depends on it, relief or not
   const box = { changed: false, x0: S, y0: S, x1: -1, y1: -1 };
   const tg = cache.tgrid;
-  // build segments: [p0, p1, n, s0, s1, touchIndex, flags, light]
+  // build segments: [p0, p1, n, s0, s1, touchIndex, flags]
   const segList = [];
   const info = [];
-  const lightDir = [-0.45, 0.8, 0.4];
-  { const l = Math.hypot(...lightDir); for (let k = 0; k < 3; k++) lightDir[k] /= l; }
   let maxR = 0;
   touchups.forEach((tu, i) => {
     if (!tu || !Array.isArray(tu.points) || !tu.points.length) return;
@@ -1410,7 +1731,10 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
     try { rgb = hexToRgb(typeof tu.color === 'string' ? tu.color : '#ffffff'); } catch { rgb = [1, 1, 1]; }
     if (!rgb || rgb.some((v) => !Number.isFinite(v))) rgb = [1, 1, 1];
     let mi = -1;
-    if (tu.group != null) { mi = G.meshNames.indexOf(String(tu.group)); if (mi < 0) return; }
+    // group = the output mesh the stroke is kept on. When that mesh is gone (its group was
+    // un-isolated and now fuses into another mesh, or renamed) the stroke paints unrestricted
+    // instead of vanishing.
+    if (tu.group != null) mi = G.meshNames.indexOf(String(tu.group));
     const pts = tu.points.filter((p) => Array.isArray(p) && p.length >= 3 && p.every((v) => Number.isFinite(Number(v)))).map((p) => [Number(p[0]), Number(p[1]), Number(p[2])]);
     if (!pts.length) return;
     // drop repeated points
@@ -1425,18 +1749,15 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
     if (radius > maxR) maxR = radius;
     if (q.length === 1) {
       const n = nrm[0] ? nrm[0].n : [0, 0, 0];
-      segList.push(...q[0], ...q[0], ...n, 0, 0, ti, 3, 0);
+      segList.push(...q[0], ...q[0], ...n, 0, 0, ti, 3);
       return;
     }
     for (let k = 0; k + 1 < q.length; k++) {
       const na = nrm[k] ? nrm[k].n : null, nb = nrm[k + 1] ? nrm[k + 1].n : null;
       let n = na && nb ? [na[0] + nb[0], na[1] + nb[1], na[2] + nb[2]] : na || nb || [0, 0, 0];
       const nl = Math.hypot(...n); n = nl > 1e-9 ? n.map((x) => x / nl) : [0, 0, 0];
-      const e = [q[k + 1][0] - q[k][0], q[k + 1][1] - q[k][1], q[k + 1][2] - q[k][2]];
-      let s = [n[1] * e[2] - n[2] * e[1], n[2] * e[0] - n[0] * e[2], n[0] * e[1] - n[1] * e[0]];
-      const sl = Math.hypot(...s) || 1; s = s.map((x) => x / sl);
       const flags = (k === 0 ? 1 : 0) | (k + 2 === q.length ? 2 : 0);
-      segList.push(...q[k], ...q[k + 1], ...n, arc[k], arc[k + 1], ti, flags, s[0] * lightDir[0] + s[1] * lightDir[1] + s[2] * lightDir[2]);
+      segList.push(...q[k], ...q[k + 1], ...n, arc[k], arc[k + 1], ti, flags);
     }
   });
   const NG = segList.length / SEGF;
@@ -1458,7 +1779,8 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
   const P = G.pos, NR = G.nrm, I = G.idx, AO = G.ao, AOC = G.aoc;
   const D = img.data;
   const L8 = lin8(), lut = srgbLut();
-  const { taper, dry, contrast, impasto } = brush;
+  const { taper, dry, contrast } = brush;
+  const shape = brush.shape ?? 0, round = brush.round ?? ROUND0, angle = brush.angle ?? 0;
   for (let y = 0; y < S; y++) {
     const row = (S - 1 - y) * S;
     for (let x = 0; x < S; x++) {
@@ -1482,7 +1804,7 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
       const mesh = G.triMesh[t];
       const di = (row + x) * 4;
       let r0 = 0, r1 = 0, r2 = 0, loaded = false, hcur = 0, hl = false;
-      let cur = -1, bestD = Infinity, bAcross = 0, bS = 0, bLight = 0, bNd = 0;
+      let cur = -1, bestD = Infinity, bAcross = 0, bS = 0, bNd = 0;
       const gs = grid.start[bk], ge = grid.start[bk + 1];
       for (let j = gs; j <= ge; j++) {
         const g = j < ge ? grid.items[j] : -1;
@@ -1490,7 +1812,7 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
         if (st !== cur) {
           if (cur >= 0 && bestD < Infinity) {
             const tu = info[cur];
-            const al0 = ribbon(bAcross, bS, tu.len, tu.radius, tu.seed, taper, dry, contrast, impasto, bLight, wantH);
+            const al0 = ribbon(bAcross, bS, tu.len, tu.radius, tu.seed, taper, dry, contrast, wantH, shape, round, angle);
             const opac = tu.opacity * smoothstep(0.2, 0.5, bNd);
             const alpha = al0 * opac;
             if (wantH) {
@@ -1550,7 +1872,7 @@ function applyTouchups(img, G, R, S, touchups, brush, aoStrength, H = null) {
         bAcross = (qx * sxv + qy * syv + qz * szv) < 0 ? -dist : dist;
         bS = l2 > 1e-20 ? segs[gb + 9] + (segs[gb + 10] - segs[gb + 9]) * tp : 0;
         if (tu.len <= 0) bAcross = Math.sqrt(d3);
-        bLight = segs[gb + 13]; bNd = nd;
+        bNd = nd;
       }
       if (loaded) {
         D[di] = lut[Math.max(0, Math.min(4096, Math.round(r0 * 4096)))];
@@ -1610,7 +1932,7 @@ function getCacheFor(G) {
  *   - AO: touch-up colours are multiplied by the texel's AO factor (= AO applied last). Whether AO
  *     is on comes from options.ao (thing.settings.ao: uses .intoTexture) if given, otherwise from the
  *     image's paintMeta (set by bakeTexture), otherwise off;
- *   - brush look (taper, dry, contrast, impasto) comes from options.paint (thing.settings.paint) if
+ *   - brush look (taper, dry, contrast) comes from options.paint (thing.settings.paint) if
  *     given, otherwise from image.paintMeta, otherwise defaults;
  *   - each touch-up's bristle pattern is seeded from its id (rng is accepted but not needed), so a
  *     stroke looks the same whether it is applied now or in a later full rebuild.
@@ -1638,10 +1960,7 @@ export function paintTouchups(image, meshes, touchups, options = {}) {
   else aoStrength = meta ? meta.aoStrength : 0;
   if (!G.hasAO) aoStrength = 0;
   let brush = meta ? meta.brush : { ...TOUCH_BRUSH };
-  if (options.paint && typeof options.paint === 'object') {
-    const o = resolveOptions({ settings: { paint: options.paint } });
-    brush = { taper: TOUCH_BRUSH.taper * (0.5 + o.strokeTaper), dry: TOUCH_BRUSH.dry * (0.5 + o.dryBrush), contrast: o.strokeContrast, impasto: o.impasto };
-  }
+  if (options.paint && typeof options.paint === 'object') brush = touchBrush(resolveOptions({ settings: { paint: options.paint } }));
   // relief / normal map: only when the image carries them (bakeTexture with normalStrength > 0)
   const nm = image.normalMap;
   const H = nm && nm.data && nm.width === S && nm.height === S && meta && meta.relief && meta.relief.length === S * S ? meta.relief : null;
@@ -1649,8 +1968,16 @@ export function paintTouchups(image, meshes, touchups, options = {}) {
   if (box.changed) dilateImage(image, R.tri, S);
   if (H && box.x1 >= 0) {
     // normals depend on the relief of the texel and its 4 neighbours -> recompute the touched box + 1
+    // (+ the blur reach when the relief is softened: the softened field is updated over the box + reach first)
     const strength = meta.normalStrength ?? DEFAULT_PAINT.normalStrength;
-    normalsRect(G, R, normalDataFor(G, S), H, strength, S, nm.data, box.x0 - 1, box.y0 - 1, box.x1 + 1, box.y1 + 1);
+    const ND = normalDataFor(G, S);
+    let Hn = H, r = 1;
+    if (meta.soft && meta.reliefSoft && meta.reliefSoft.length === S * S) {
+      const RM = softReach(meta.soft);
+      softenRelief(H, chartIds(R.tri, ND.chart, S), S, meta.soft, meta.reliefSoft, box.x0 - RM, box.y0 - RM, box.x1 + RM, box.y1 + RM);
+      Hn = meta.reliefSoft; r = RM + 1;
+    }
+    normalsRect(G, R, ND, Hn, strength, S, nm.data, box.x0 - r, box.y0 - r, box.x1 + r, box.y1 + r);
     dilateData(nm.data, R.tri, S, NFLAT);
   }
   return image;

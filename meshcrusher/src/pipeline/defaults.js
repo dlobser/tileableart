@@ -48,6 +48,43 @@ export const DEFAULT_INFLATE = Object.freeze({
 export const DEFAULT_COLOR = '#b08050';
 export const DEFAULT_GROUP = 'main';
 
+/**
+ * Groups organise parts; a FUSE SET is what becomes one output mesh (and one fused skin).
+ *   settings.groups = { [groupName]: { isolate: boolean } }
+ * A group that is not isolated shares the fuse set of 'main', so its parts melt into everything
+ * else that is not isolated. An isolated group is its own fuse set. 'main' is never isolated.
+ * A Thing WITHOUT settings.groups is from before the toggle (or straight from a generator): there
+ * every group is isolated, which is how groups always behaved.
+ */
+export function isIsolated(groupsMap, name) {
+  if (!name || name === DEFAULT_GROUP) return false;
+  if (!groupsMap || typeof groupsMap !== 'object') return true;
+  const g = groupsMap[name];
+  return !!(g && g.isolate);
+}
+const groupNameOf = (part) => (part && typeof part.group === 'string' && part.group) || DEFAULT_GROUP;
+/** Name of the fuse set (= output mesh) a part belongs to. */
+export function fuseSetOf(part, groupsMap) {
+  const g = groupNameOf(part);
+  return isIsolated(groupsMap, g) ? g : DEFAULT_GROUP;
+}
+/**
+ * The groups map a document keeps. Without one (an old document, generator output): every
+ * existing group isolated (unchanged behaviour). With one: only isolated entries of groups that
+ * still have parts, so a group name that is made again later (Group, rename) starts un-isolated.
+ */
+export function materializeGroups(parts, groupsMap) {
+  const out = {};
+  const used = new Set();
+  for (const p of parts || []) { const g = groupNameOf(p); if (g !== DEFAULT_GROUP) used.add(g); }
+  if (groupsMap && typeof groupsMap === 'object') {
+    for (const [k, v] of Object.entries(groupsMap)) if (used.has(k) && v && v.isolate) out[k] = { isolate: true };
+    return out;
+  }
+  for (const g of used) out[g] = { isolate: true };
+  return out;
+}
+
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
 const numOrNull = (v, d) => (v === null ? null : typeof v === 'number' && Number.isFinite(v) ? v : d);
 

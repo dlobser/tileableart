@@ -14,7 +14,7 @@ import { PaintTool } from './paintTool.js';
 import { presetEllipse, mirrorPartData } from './shapes.js';
 import { newPartCurve, colorForNewPart } from './newPartDefaults.js';
 import { centrePivotData } from './pivot.js';
-import { blendKey, partFromNote, uniqueGroupName, groupOf } from './blendInfo.js';
+import { blendKey, partFromNote, uniqueGroupName, groupOf, fuseOf } from './blendInfo.js';
 import { RNG } from '../src/core/rng.js';
 import * as api from './api.js';
 import * as exporter from './exporter.js';
@@ -179,7 +179,7 @@ const buildKey = () => {
 const geomKey = () => {
   const t = store.thing;
   const { paint, ao, paintRules, vertexColors, lods, ...geo } = t.settings || {};
-  return JSON.stringify([t.seed, geo, t.parts]);
+  return JSON.stringify([t.seed, geo, t.parts.map(({ paintOverride, ...p }) => p)]);
 };
 
 // autosave: ≥ 1 s idle, never while a gizmo drag / paint stroke is in progress
@@ -305,7 +305,7 @@ function renderBuildNotes(stats) {
       // parts may be given as ids or as part names
       const byName = new Map(store.thing.parts.map((p) => [p.name, p.id]));
       const ids = Array.isArray(w.parts) ? [...new Set(w.parts.map((x) => (known.has(x) ? x : byName.get(x))).filter(Boolean))] : [];
-      const gIds = !ids.length && w.group ? store.thing.parts.filter((p) => groupOf(p) === w.group).map((p) => p.id) : [];
+      const gIds = !ids.length && w.group ? store.thing.parts.filter((p) => fuseOf(p, store.thing) === w.group).map((p) => p.id) : [];
       const target = ids.length === 1 ? { kind: 'part', id: ids[0] } : ids.length ? { kind: 'group', ids, name: ids.map((id) => `"${store.getPart(id).name}"`).join(' + ') }
         : gIds.length ? { kind: 'group', ids: gIds, name: `group '${w.group}'` } : null;
       notes.push({ text: String(w.message || w.code || ''), level: w.level === 'info' ? 'info' : 'warn', target, group: w.group || null });
@@ -551,6 +551,7 @@ function addPart() {
     });
   }, { structural: true });
   store.select(id);
+  sketch.setMode('edit'); // the new ellipse is there to be reshaped
 }
 
 const swapSide = (name, fallback) => (/\bleft\b/i.test(name) ? name.replace(/\bleft\b/i, 'right')
@@ -647,7 +648,7 @@ function groupSelected() {
   while (existing.has('group' + n)) n++;
   const name = 'group' + n;
   store.updateParts(ids, 'group selected', (p) => { p.group = name; }, { structural: true });
-  log(`put ${ids.length} part${ids.length > 1 ? 's' : ''} into group "${name}" (rename it with the inspector's group field)`, 'ok');
+  log(`put ${ids.length} part${ids.length > 1 ? 's' : ''} into group "${name}": it still fuses with everything else (tick isolate on the group to give it its own skin)`, 'ok');
 }
 
 /** Selected parts -> one group with merge on, so they melt together (Full build). */
@@ -655,8 +656,8 @@ function fuseSelected() {
   const sel = store.selectedParts;
   if (sel.length < 2) {
     if (sel.length === 1) {
-      const g = groupOf(sel[0]);
-      const ids = store.thing.parts.filter((p) => groupOf(p) === g).map((p) => p.id);
+      const g = fuseOf(sel[0], store.thing);
+      const ids = store.thing.parts.filter((p) => fuseOf(p, store.thing) === g).map((p) => p.id);
       store.updateParts(ids, `fuse group ${g}`, (p) => { p.merge = true; });
       setStatus(ids.length > 1 ? `'${g}' is fused (merge on for all ${ids.length} parts)${state.mode !== 'full' ? ' — blending shows in a Full build' : ''}` : `"${sel[0].name}" is alone in '${g}': select the parts it should melt into and Fuse again`, ids.length > 1 ? 'ok' : 'warn');
       return;
@@ -686,7 +687,10 @@ function separateSelected() {
     const q = probe.parts.find((x) => x.id === p.id);
     if (q) q.group = n;
   }
-  store.updateParts(sel.map((p) => p.id), 'separate selected', (p) => { p.group = names.get(p.id) || p.group; p.merge = false; }, { structural: true });
+  store.updateParts(sel.map((p) => p.id), 'separate selected', (p, d) => {
+    p.group = names.get(p.id) || p.group; p.merge = false;
+    d.settings.groups = { ...(d.settings.groups || {}), [p.group]: { isolate: true } }; // separate = its own mesh
+  }, { structural: true });
   setStatus(`Separated ${sel.length} part${sel.length > 1 ? 's' : ''}: each is its own raw mesh now (no blending)`, 'ok');
 }
 
@@ -1103,6 +1107,24 @@ on('#btn-download-obj', 'click', async () => { const r = await currentFullResult
   window.addEventListener('resize', apply);
 })();
 
+// ---- maximise the panel under the mouse (` key) ----------------------------------------------
+
+const MAX_PANELS = { viewport: "#viewport", sketch: "#sketch", left: "#left", right: "#right" };
+let hoverPanel = null;
+window.addEventListener("pointermove", (e) => {
+  const t = e.target instanceof Element ? e.target : null;
+  hoverPanel = null;
+  if (t) for (const [k, selr] of Object.entries(MAX_PANELS)) if (t.closest(selr)) { hoverPanel = k; break; }
+}, { passive: true });
+function toggleMaximise() {
+  const b = document.body;
+  const cur = Object.keys(MAX_PANELS).find((k) => b.classList.contains("max-" + k));
+  for (const k of Object.keys(MAX_PANELS)) b.classList.remove("max-" + k);
+  if (!cur && hoverPanel) b.classList.add("max-" + hoverPanel);
+  if (cur || hoverPanel) setStatus(cur ? "Panels restored" : "Maximised (press ` again to restore)");
+  window.dispatchEvent(new Event("resize"));
+}
+
 // ---- help ------------------------------------------------------------------------------------
 
 function toggleHelp() {
@@ -1121,6 +1143,7 @@ window.addEventListener('keydown', guard((e) => {
   if (isTyping(e)) return;
   if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); toggleHelp(); return; }
   if ($('#help-dialog')?.open) return; // shortcuts are off while help is up
+  if ((e.key === '`' || e.key === '~' || e.code === 'Backquote') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); toggleMaximise(); return; }
   const k = e.key;
   const ctrl = e.ctrlKey || e.metaKey;
   if (ctrl && (k === 'z' || k === 'Z')) { e.preventDefault(); if (e.shiftKey) store.redo(); else store.undo(); return; }

@@ -9,7 +9,7 @@
 
 import { el, guard, setStatus, round } from './util.js';
 import { fmtLen } from './controls.js';
-import { groupBlend, groupColor } from './blendInfo.js';
+import { groupBlend, groupColor, analyzeGroups, fuseOf, groupIsolated } from './blendInfo.js';
 
 export const CENTRE_PIVOT_TITLE = 'Centre pivot (C): move each selected part\'s pivot to the centre of its outline\'s shape without moving the part in the world (one undo step). Centred in the part\'s plane only: the inflation depth always starts on the plane, so it can\'t be centred.';
 
@@ -101,24 +101,58 @@ export class PartsPanel {
     this.store.endGesture();
   }
 
+  _setIsolate(g, on) {
+    this.store.update(on ? `isolate group ${g}` : `un-isolate group ${g}`, (d) => {
+      const m = { ...(d.settings.groups || {}) };
+      if (on) m[g] = { isolate: true }; else delete m[g];
+      d.settings.groups = m;
+    }, { structural: true });
+    this.store.endGesture();
+    const preview = this.hooks.mode && this.hooks.mode() !== 'full';
+    setStatus(on
+      ? `'${g}' is isolated: it gets its own skin and no longer fuses with the rest${preview ? ' — visible in a Full build (B)' : ''}`
+      : `'${g}' fuses with everything that is not isolated${preview ? ' — visible in a Full build (B)' : ''}`, 'ok');
+  }
+
   _groupHeader(g, parts, gi, sel) {
-    const merged = parts.some((p) => p.merge !== false);
+    // fusing is decided per fuse set: the group itself when isolated, otherwise everything not isolated ('main')
+    const thing = this.store.thing;
+    const isolated = groupIsolated(thing, g);
+    const joins = g !== 'main' && !isolated; // an organising group: its parts fuse with 'main'
+    const sets = analyzeGroups(thing);
+    const setInfo = sets.get(fuseOf(parts[0], thing));
+    // swatch colour = the viewport's group overlay colour, which is per fuse set (output mesh)
+    const ci = [...sets.keys()].indexOf(fuseOf(parts[0], thing));
+    if (ci >= 0) gi = ci;
+    const setParts = setInfo ? setInfo.parts : parts;
+    const merged = setInfo ? setInfo.merged : parts.some((p) => p.merge !== false);
     const allSel = parts.every((p) => sel.has(p.id));
+    // the chip switches merge for the whole fuse set (a set is fused if ANY of its parts merges,
+    // so switching only this group's parts could do nothing). For a group that is not isolated
+    // that set is everything not isolated; it says so, which also covers a 'main' with no parts.
+    const n = setParts.length;
     const chip = el('button', {
       class: 'chip ' + (merged ? 'fused' : 'separate'),
-      text: merged ? 'fused' : 'separate',
-      title: merged
-        ? `FUSED: the parts of '${g}' melt into one smooth surface (Full build only). Click to make them separate (merge off for all ${parts.length}).`
-        : `SEPARATE: the parts of '${g}' are put together raw, no blending. Click to fuse them (merge on for all ${parts.length}).`,
+      text: joins ? (merged ? 'fuses with all' : 'with main (raw)') : merged ? 'fused' : 'separate',
+      title: joins
+        ? `'${g}' is not isolated: its parts are built together with every other part that is not isolated (${n} in all). ${merged ? 'They melt into one smooth surface (Full build only). Click to make them all separate (merge off for' : 'They are put together raw, no blending. Click to fuse them all (merge on for'} all ${n}).`
+        : merged
+          ? `FUSED: the parts of '${g}' melt into one smooth surface (Full build only). Click to make them separate (merge off for all ${n}).`
+          : `SEPARATE: the parts of '${g}' are put together raw, no blending. Click to fuse them (merge on for all ${n}).`,
     });
-    chip.addEventListener('click', guard((e) => { e.stopPropagation(); this._toggleFuse(g, parts, merged); }));
+    chip.addEventListener('click', guard((e) => { e.stopPropagation(); this._toggleFuse(fuseOf(parts[0], thing), setParts, merged); }));
+    const iso = el('input', { type: 'checkbox' });
+    iso.checked = isolated;
+    iso.addEventListener('change', guard(() => this._setIsolate(g, iso.checked)));
+    const isoLbl = el('label', { class: 'gh-iso', title: `Isolate: '${g}' gets its own skin (and its own output mesh) and stops fusing with other parts. Off: the group only keeps parts together in this list and they fuse with everything else that is not isolated.` }, [iso, ' isolate']);
+    for (const x of [iso, isoLbl]) { x.addEventListener('click', (e) => e.stopPropagation()); x.addEventListener('pointerdown', (e) => e.stopPropagation()); }
     const sw = el('span', { class: 'grp-sw' + (merged ? '' : ' hatch'), style: { background: groupColor(gi) } });
     const hdr = el('div', {
       class: 'group-hdr' + (allSel ? ' sel' : '') + (merged ? ' fused' : ' separate'),
       title: 'click to select the group (Ctrl/Shift+click adds)',
       onclick: (e) => this._clickGroup(e, parts),
     }, [
-      el('div', { class: 'gh-top' }, [sw, el('span', { class: 'gh-name', text: g }), el('span', { class: 'muted', text: ` ${parts.length} part${parts.length > 1 ? 's' : ''}` }), chip]),
+      el('div', { class: 'gh-top' }, [sw, el('span', { class: 'gh-name', text: g }), el('span', { class: 'muted', text: ` ${parts.length} part${parts.length > 1 ? 's' : ''}` }), ...(g !== 'main' ? [isoLbl] : []), chip]),
     ]);
     if (merged) {
       const gb = groupBlend(parts);
@@ -139,7 +173,7 @@ export class PartsPanel {
       const defLbl = el('label', { class: 'gh-def', title: def.title }, [def, ' default']);
       defLbl.addEventListener('click', (e) => e.stopPropagation());
       hdr.append(el('div', { class: 'gh-blend' }, [el('span', { class: 'muted', text: 'blend' }), range, val, defLbl]));
-      if (parts.length === 1) hdr.append(el('div', { class: 'gh-note hint', text: 'alone: nothing to blend with' }));
+      if (setParts.length === 1) hdr.title = 'This part is alone: nothing to blend with';
     }
     return hdr;
   }
@@ -157,8 +191,9 @@ export class PartsPanel {
     if (ae && this.list.contains(ae) && ae.type === 'range') { this._pending = true; return; }
     const scroll = this.list.scrollTop;
     this.list.innerHTML = '';
+    this.list.removeAttribute('title');
     if (!doc.parts.length) {
-      this.list.append(el('div', { class: 'hint', text: 'No parts. Generate something from the library, or draw one in the sketch pad (Draw mode).' }));
+      this.list.title = 'No parts. Generate something from the library, or draw one in the sketch pad (Draw mode).';
       return;
     }
     let gi = 0;

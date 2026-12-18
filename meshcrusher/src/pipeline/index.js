@@ -30,7 +30,7 @@ import { planLODs, materializeLOD } from '../surface/lod.js';
 import { RNG } from '../core/rng.js';
 import { computeNormals, mergeMeshes, vertexCount, triangleCount } from '../core/mesh.js';
 import { hexToRgb } from '../core/color.js';
-import { normalizeThing, DEFAULT_GROUP } from './defaults.js';
+import { normalizeThing, DEFAULT_GROUP, fuseSetOf } from './defaults.js';
 
 export { normalizeThing, DEFAULT_SETTINGS, DEFAULT_INFLATE, DEFAULT_AO_SETTINGS, DEFAULT_DUMMY, VERTEX_COLOR_MODES, MAX_LODS } from './defaults.js';
 
@@ -56,11 +56,15 @@ export function stageRng(seed, label) {
   return new RNG(seed).fork(String(label));
 }
 
-/** Group parts (in first-appearance order). Returns [{ name, merged, indices:[partIndex] }]. */
-export function groupParts(parts) {
+/**
+ * Parts by fuse set (in first-appearance order): one entry per output mesh. groupsMap is
+ * settings.groups (see defaults.js fuseSetOf); without it every group is its own set.
+ * Returns [{ name, merged, indices:[partIndex] }].
+ */
+export function groupParts(parts, groupsMap) {
   const map = new Map();
   parts.forEach((p, i) => {
-    const g = p.group || DEFAULT_GROUP;
+    const g = fuseSetOf(p, groupsMap);
     if (!map.has(g)) map.set(g, { name: g, indices: [] });
     map.get(g).indices.push(i);
   });
@@ -95,7 +99,7 @@ export function geometryKey(thing) {
   const s = thing.settings || {};
   return JSON.stringify({
     seed: thing.seed,
-    voxelSize: s.voxelSize, blend: s.blend, jank: s.jank, decimate: s.decimate, decimateDetail: s.decimateDetail, textureSize: s.textureSize,
+    voxelSize: s.voxelSize, blend: s.blend, groups: s.groups, jank: s.jank, decimate: s.decimate, decimateDetail: s.decimateDetail, textureSize: s.textureSize,
     parts: (thing.parts || []).map((p) => ({
       id: p.id, outline: p.outline, transform: p.transform, inflate: p.inflate, deform: p.deform,
       op: p.op, group: p.group, merge: p.merge, blend: p.blend, color: p.color,
@@ -215,11 +219,11 @@ export function blendWarnings(thing, partMeshes, groups, groupStats) {
     if (p.blend == null || p.op === 'subtract' || !boxes[i]) return;
     const near = [];
     parts.forEach((q, j) => {
-      if (j === i || q.group === p.group || q.op === 'subtract' || !boxes[j]) return;
+      if (j === i || fuseSetOf(q, settings.groups) === fuseSetOf(p, settings.groups) || q.op === 'subtract' || !boxes[j]) return;
       if (boxesNear(boxes[i], boxes[j], p.blend)) near.push(q);
     });
     for (const q of near.slice(0, 3)) {
-      add('cross-group', 'warn', p.group, [p, q], `parts ${nm(p)} and ${nm(q)} are in different groups ('${p.group}', '${q.group}') and can never blend: put them in the same merged group to join them`);
+      add('cross-group', 'warn', fuseSetOf(p, settings.groups), [p, q], `parts ${nm(p)} and ${nm(q)} are in groups that do not fuse together ('${p.group}', '${q.group}') and can never blend: turn off isolate on the group, or put them in the same group`);
     }
   });
   return out;
@@ -251,7 +255,7 @@ function buildGeometry(thing, progress, errors, timings) {
 
   // ---- per group -------------------------------------------------------------------------
   ts = now();
-  const groups = groupParts(parts);
+  const groups = groupParts(parts, settings.groups);
   const groupStats = [];
   let meshes = [];
   progress('merge', 0, groups.length);

@@ -201,6 +201,8 @@ export class LibraryPanel {
         p.id = this.store.nextId(d);
         added.push(p.id);
         if (sep) p.group = `${prefix}_${p.group || 'main'}`;
+        // a generator's groups are separate meshes by design: keep them isolated in this document
+        if (p.group && p.group !== 'main' && !(d.settings.groups && p.group in d.settings.groups) && !d.parts.some((q) => q.group === p.group && !added.includes(q.id))) d.settings.groups = { ...(d.settings.groups || {}), [p.group]: { isolate: true } };
         p.transform = p.transform || {};
         const pos = Array.isArray(p.transform.position) ? p.transform.position.slice() : [0, 0, 0];
         pos[0] = (Number(pos[0]) || 0) + dx;

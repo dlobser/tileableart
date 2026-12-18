@@ -10,7 +10,8 @@
 // primary (last clicked). It is saved in undo snapshots but is never allowed to reference an
 // id that no longer exists in the document.
 
-import { normalizeThing, nextPartId } from '../src/pipeline/defaults.js';
+import { normalizeThing, nextPartId, materializeGroups } from '../src/pipeline/defaults.js';
+import { migrateRangeKeys } from '../src/surface/paintRules.js';
 import { clone, log } from './util.js';
 
 const MAX_UNDO = 200;
@@ -135,6 +136,26 @@ function keepOutlineExtras(src, t) {
   });
 }
 
+/** paint option keys the painter no longer has (dropped on load so the editor shows no dead control) */
+const REMOVED_PAINT_KEYS = ['impasto'];
+
+/**
+ * Drops REMOVED_PAINT_KEYS from settings.paint, each rule's paint and each part's paintOverride.paint, and
+ * converts the old per-stroke size ranges (strokeLengthMin/Max, strokeWidthMin/Max) to the nearest
+ * strokeLengthVariation / strokeWidthVariation (paintRules.js migrateRangeKeys).
+ */
+function dropRemovedPaintKeys(t) {
+  const RANGE = ['strokeLengthMin', 'strokeLengthMax', 'strokeWidthMin', 'strokeWidthMax'];
+  const has = (p) => !!p && typeof p === 'object' && [...REMOVED_PAINT_KEYS, ...RANGE].some((k) => k in p);
+  const strip = (p) => { const q = migrateRangeKeys({ ...p }); for (const k of REMOVED_PAINT_KEYS) delete q[k]; return q; };
+  if (has(t.settings.paint)) t.settings.paint = strip(t.settings.paint);
+  if (Array.isArray(t.settings.paintRules)) t.settings.paintRules = t.settings.paintRules.map((r) => (has(r.paint) ? { ...r, paint: strip(r.paint) } : r));
+  for (const p of t.parts) {
+    const o = p.paintOverride;
+    if (o && typeof o === 'object' && has(o.paint)) p.paintOverride = { ...o, paint: strip(o.paint) };
+  }
+}
+
 /** normalizeThing + the editor's own normalisation of touchups / dummies / settings.ao. */
 export function normalizeDoc(thing) {
   const t = normalizeThing(thing);
@@ -149,7 +170,10 @@ export function normalizeDoc(thing) {
     }
     t.settings.paintRules = rules;
   }
+  dropRemovedPaintKeys(t);
   t.settings.ao = normalizeAo(t.settings.ao);
+  // which groups fuse on their own (see defaults.js): a document without the map keeps every group isolated
+  t.settings.groups = materializeGroups(t.parts, t.settings.groups);
   t.touchups = normalizeTouchups(t.touchups);
   t.dummies = normalizeDummies(t.dummies, t.parts);
   return t;
