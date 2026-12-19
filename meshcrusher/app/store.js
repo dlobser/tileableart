@@ -2,9 +2,15 @@
 //
 //   store.update('label', (draft) => { draft.parts[0].color = '#fff'; }, { coalesce: 'color:p1' })
 //
-// Listeners get (kind, info): kind = 'doc' | 'select' | 'saved'.
+// Listeners get (kind, info): kind = 'doc' | 'select' | 'spine' | 'saved'.
 //   'doc'    info: { label, structural, partIds?, replaced?, ...opts.info }
 //   'select' info: { ids, primary }
+//   'spine'  info: { spineId, points: ['spineId:index', ...] }
+//
+// Spine selection (src/deform/spine.js) is separate from the part selection, so the parts a spine
+// should be assigned to can stay selected while it is edited: spineId = the spine shown / inspected,
+// spinePts = selected control points of ANY spine, keyed 'spineId:index'. Not part of undo snapshots;
+// keys that no longer exist are pruned after every document change.
 //
 // Selection: an ordered list of ids (parts 'p…' and dummy planes 'd…'); the last one is the
 // primary (last clicked). It is saved in undo snapshots but is never allowed to reference an
@@ -15,6 +21,34 @@ import { migrateRangeKeys } from '../src/surface/paintRules.js';
 import { clone, log } from './util.js';
 
 const MAX_UNDO = 200;
+
+/**
+ * Group renames carry spine targets along: a group name that vanished from the parts, whose former
+ * parts all moved to ONE group name that did not exist before, was renamed (the inspector's group
+ * field edits every selected part). Mutates and returns next.
+ */
+export function followGroupRenames(prev, next) {
+  if (!prev || !next || !Array.isArray(next.spines) || !next.spines.length) return next;
+  const gOf = (p) => (p && typeof p.group === 'string' && p.group.trim()) || 'main';
+  const before = new Map(), now = new Map();
+  for (const p of prev.parts || []) before.set(p.id, gOf(p));
+  const nowGroups = new Set();
+  for (const p of next.parts || []) { if (!p) continue; now.set(p.id, gOf(p)); nowGroups.add(gOf(p)); }
+  const oldGroups = new Set(before.values());
+  const renames = new Map();
+  for (const g of oldGroups) {
+    if (nowGroups.has(g)) continue;
+    const moved = new Set();
+    for (const [id, og] of before) if (og === g && now.has(id)) moved.add(now.get(id));
+    if (moved.size === 1) { const h = [...moved][0]; if (!oldGroups.has(h)) renames.set(g, h); }
+  }
+  if (!renames.size) return next;
+  for (const sp of next.spines) {
+    if (!sp || !sp.targets || !Array.isArray(sp.targets.groups)) continue;
+    sp.targets.groups = [...new Set(sp.targets.groups.map((g) => renames.get(g) || g))];
+  }
+  return next;
+}
 const COALESCE_MS = 1200;
 
 // ---- Addendum 2 fields (touchups, dummies, settings.ao) --------------------------------------
@@ -203,6 +237,8 @@ export class Store {
     this.undoStack = [];
     this.redoStack = [];
     this.selection = [];    // ordered ids, last = primary
+    this.spineId = null;    // spine shown in the 3D view / inspector
+    this.spinePts = new Set(); // selected spine control points 'spineId:index'
     this.version = 0;       // bumps on every doc change
     this.savedVersion = 0;  // version at last save/load
     this.listeners = new Set();
@@ -242,7 +278,7 @@ export class Store {
   update(label, mutator, opts = {}) {
     const draft = clone(this.doc);
     const ret = mutator(draft);
-    const next = normalizeDoc(ret && typeof ret === 'object' ? ret : draft);
+    const next = normalizeDoc(followGroupRenames(this.doc, ret && typeof ret === 'object' ? ret : draft));
     const nowT = performance.now();
     // gesture: true = the edits belong to one drag (ended by endGesture), so a pause mid-drag
     // never splits it into two undo steps
@@ -260,8 +296,10 @@ export class Store {
     if (opts.select !== undefined) this.selection = this._cleanIds(opts.select);
     this._pruneSelection();
     const selChanged = before !== this.selection.join('\n');
+    const spineChanged = opts.spine !== undefined ? this._setSpineState(opts.spine) : this._pruneSpine();
     this._emit('doc', { ...(opts.info || {}), label, structural: !!opts.structural, partIds: opts.partIds || null });
     if (selChanged) this._emit('select', this._selInfo());
+    if (spineChanged) this._emit('spine', this._spineInfo());
   }
 
   /** Replace the whole document (load / generate / new). Undoable unless resetHistory. */
@@ -273,8 +311,12 @@ export class Store {
     this.version++;
     if (saved) this.savedVersion = this.version;
     this.selection = [];
+    const sp = this.spineId !== null || this.spinePts.size > 0;
+    this.spineId = null;
+    this.spinePts = new Set();
     this._emit('doc', { label, structural: true, replaced: true });
     this._emit('select', this._selInfo());
+    if (sp) this._emit('spine', this._spineInfo());
   }
 
   _restore(snap, label) {
@@ -284,8 +326,10 @@ export class Store {
     const before = this.selection.join('\n');
     this.selection = this._cleanIds(Array.isArray(sel) ? sel : sel ? [sel] : []);
     this._lastCoalesce = null;
+    const spineChanged = this._pruneSpine();
     this._emit('doc', { label, structural: true });
     if (before !== this.selection.join('\n')) this._emit('select', this._selInfo());
+    if (spineChanged) this._emit('spine', this._spineInfo());
   }
 
   undo() {
@@ -346,6 +390,59 @@ export class Store {
   }
 
   isSelected(id) { return this.selection.includes(id); }
+
+  // ---- spine selection -------------------------------------------------------------------------
+
+  getSpine(id) { return (this.doc.spines || []).find((s) => s.id === id) || null; }
+  get activeSpine() { return this.spineId ? this.getSpine(this.spineId) : null; }
+  /** Selected spine points as [{ spineId, index }] (document order). */
+  get spinePointList() {
+    const out = [];
+    for (const s of this.doc.spines || []) s.points.forEach((_, i) => { if (this.spinePts.has(s.id + ':' + i)) out.push({ spineId: s.id, index: i }); });
+    return out;
+  }
+  _spineInfo() { return { spineId: this.spineId, points: [...this.spinePts] }; }
+  _validSpineKey(k) {
+    const i = k.lastIndexOf(':');
+    const s = i > 0 ? this.getSpine(k.slice(0, i)) : null;
+    const n = Number(k.slice(i + 1));
+    return !!s && Number.isInteger(n) && n >= 0 && n < s.points.length;
+  }
+  /** Drop a vanished active spine / point keys. Returns true if anything changed. */
+  _pruneSpine() {
+    let ch = false;
+    if (this.spineId && !this.getSpine(this.spineId)) { this.spineId = null; ch = true; }
+    for (const k of [...this.spinePts]) if (!this._validSpineKey(k)) { this.spinePts.delete(k); ch = true; }
+    return ch;
+  }
+  /** state: { spineId?, points? } (points: keys). Returns true if it changed. */
+  _setSpineState(state) {
+    const before = JSON.stringify(this._spineInfo());
+    if (state && state.spineId !== undefined) this.spineId = state.spineId || null;
+    if (state && state.points !== undefined) this.spinePts = new Set((state.points || []).filter((k) => typeof k === 'string'));
+    this._pruneSpine();
+    return JSON.stringify(this._spineInfo()) !== before;
+  }
+  /** Show / inspect a spine (null = none). Keeps only that spine's selected points (unless points is given). */
+  selectSpine(id, { points } = {}) {
+    const keep = points !== undefined ? points : [...this.spinePts].filter((k) => id && k.startsWith(id + ':'));
+    if (this._setSpineState({ spineId: id, points: keep })) this._emit('spine', this._spineInfo());
+  }
+  /**
+   * Replace (add: add to, toggle: toggle, remove: take out of) the selected spine points; keys
+   * 'spineId:index'. spineId (optional) also makes that spine the shown / inspected one, keeping the
+   * points of other spines (the "Spine points" mode selects across spines).
+   */
+  setSpinePoints(keys, { add = false, toggle = false, remove = false, spineId } = {}) {
+    let next;
+    if (toggle) { next = new Set(this.spinePts); for (const k of keys) { if (next.has(k)) next.delete(k); else next.add(k); } }
+    else if (remove) { next = new Set(this.spinePts); for (const k of keys) next.delete(k); }
+    else if (add) next = new Set([...this.spinePts, ...keys]);
+    else next = new Set(keys);
+    const state = { points: [...next] };
+    if (spineId !== undefined) state.spineId = spineId;
+    if (this._setSpineState(state)) this._emit('spine', this._spineInfo());
+  }
   get selectedIds() { return this.selection.slice(); }
   get primaryId() { return this.selection.length ? this.selection[this.selection.length - 1] : null; }
   /** Primary PART id: the most recently selected part (dummies are skipped). */

@@ -23,10 +23,12 @@ const MIN_QUALITY = 0.04;
 
 /**
  * @param {Mesh} mesh closed triangle mesh (positions/indices, optional colors/partIds)
- * @param {{ratio?:number, jank?:number, rng?:RNG}} opts ratio = fraction of triangles to remove
+ * @param {{ratio?:number, jank?:number, rng?:RNG, weights?:Float32Array}} opts ratio = fraction of triangles to remove;
+ *        weights (optional, per vertex): an edge's cost is multiplied by the larger weight of its two
+ *        ends (a collapsed vertex keeps the larger one), so heavy areas are collapsed later
  * @returns {Mesh} new mesh with positions, indices, normals and carried colors/partIds
  */
-export function decimateMesh(mesh, { ratio = 0.5, jank = 0.5, detail = 0, rng } = {}) {
+export function decimateMesh(mesh, { ratio = 0.5, jank = 0.5, detail = 0, rng, weights = null } = {}) {
   if (!mesh || !mesh.positions || !mesh.indices) return { positions: new Float32Array(0), indices: new Uint32Array(0), normals: new Float32Array(0) };
   const V = Math.floor(mesh.positions.length / 3);
   const T = Math.floor(mesh.indices.length / 3);
@@ -43,6 +45,7 @@ export function decimateMesh(mesh, { ratio = 0.5, jank = 0.5, detail = 0, rng } 
   const pos = Float64Array.from(mesh.positions.subarray(0, V * 3));
   const col = hasCol ? Float32Array.from(mesh.colors.subarray(0, V * 3)) : null;
   const pid = hasPid ? Uint16Array.from(mesh.partIds.subarray(0, V)) : null;
+  const wt = weights && weights.length >= V ? Float32Array.from(weights.subarray(0, V)) : null;
   const tri = new Int32Array(T * 3);
   const talive = new Uint8Array(T);
   for (let t = 0; t < T; t++) {
@@ -217,6 +220,7 @@ export function decimateMesh(mesh, { ratio = 0.5, jank = 0.5, detail = 0, rng } 
       cost += (dr * dr + dg * dg + db * db) * L2 * 0.5;
     }
     if (pid && pid[a] !== pid[b]) cost += L2 * 0.05;
+    if (wt) cost *= wt[a] > wt[b] ? wt[a] : wt[b];
     return cost;
   }
 
@@ -273,6 +277,7 @@ export function decimateMesh(mesh, { ratio = 0.5, jank = 0.5, detail = 0, rng } 
     s = s < 0 ? 0 : s > 1 ? 1 : s;
     if (col) for (let k = 0; k < 3; k++) col[a * 3 + k] += (col[b * 3 + k] - col[a * 3 + k]) * s;
     if (pid && s > 0.5) pid[a] = pid[b];
+    if (wt && wt[b] > wt[a]) wt[a] = wt[b];
     pos[a * 3] = px; pos[a * 3 + 1] = py; pos[a * 3 + 2] = pz;
     for (let m = 0; m < 10; m++) Q[a * 10 + m] += Q[b * 10 + m];
     ver[a]++; ver[b]++;

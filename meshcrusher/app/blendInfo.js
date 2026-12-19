@@ -8,6 +8,9 @@
 //     default to 0.4 x voxel size);
 //   * a fillet smaller than about one voxel (settings.voxelSize, possibly raised automatically for
 //     big groups) has no visible effect;
+//   * a part with fine detail on (part.detail) is fused at the requested voxel size even when the group's
+//     grid was raised (stats.groups[].detailVoxelSize), or at its own part.detailVoxel
+//     (stats.groups[].detailVoxels[id]): its fillets are judged against that;
 //   * fusing is only visible in a FULL build — Preview always shows the raw, un-fused parts.
 
 import { fmtLen } from './controls.js';
@@ -77,8 +80,10 @@ export function explainPart(part, thing, { buildGroups = null } = {}) {
   }
   const blend = effectiveBlend(part, s);
   const built = buildGroups && buildGroups.find && buildGroups.find((x) => x && x.name === g.name);
-  const voxel = built && Number.isFinite(built.voxelSize) ? built.voxelSize : s.voxelSize || 0.02;
-  const raised = built && Number.isFinite(built.voxelSize) && built.voxelSize > (s.voxelSize || 0.02) * 1.01;
+  const voxel = builtVoxel(part, built, s);
+  const raised = voxel > (s.voxelSize || 0.02) * 1.01;
+  const fd = fineDetailNote(part, built, s);
+  const detailNote = fd ? ' ' + fd : '';
   const mergeNote = part.merge === false ? ` Its own merge is off, which does nothing here: '${g.name}' fuses because ${g.mergeOn} other part${g.mergeOn > 1 ? 's have' : ' has'} merge on. To keep it apart, give it its own group ("Separate selected").` : '';
   // the fillet is about blend/4 deep: <= 1 voxel invisible, 1-2 voxels subtle, >= 2 voxels reads
   const addFixes = () => {
@@ -86,12 +91,13 @@ export function explainPart(part, thing, { buildGroups = null } = {}) {
     fixes.push({ id: 'raiseBlend', label: `Blend → ${fmtLen(want)}`, title: `Set this part's blend to 2 × the voxel size (${fmtLen(want)}), the smallest blend that reads clearly` });
     const wantVoxel = Math.max(0.004, Math.round((blend / 2) * 1000) / 1000);
     if (!raised && wantVoxel < (s.voxelSize || 0.02) && blend > 0) fixes.push({ id: 'lowerVoxel', label: `Voxel → ${fmtLen(wantVoxel)}`, title: `Lower the Thing's voxel size to ${fmtLen(wantVoxel)} (finer detail, slower builds)` });
+    if (raised && part.detail !== true) fixes.push({ id: 'fineDetail', label: 'Fine detail', title: `Turn on fine detail for this part: the area around it (and its joins) is fused at the ${fmtLen(s.voxelSize || 0.02)} you asked for instead of the raised ${fmtLen(voxel)} (Full build)` });
   };
   if (part.op !== 'subtract' && blend < voxel * 0.999) {
     addFixes();
     return {
       state: 'tooSmall',
-      text: `Blend ${fmtLen(blend)} is below the ${fmtLen(voxel)} voxel size${raised ? ' (raised automatically for this big group)' : ''} — no visible effect. A blend needs about 2 × the voxel size (${fmtLen(voxel * 2)}) to read: raise blend or lower voxel size.${mergeNote}`,
+      text: `Blend ${fmtLen(blend)} is below the ${fmtLen(voxel)} voxel size${raised ? ' (raised automatically for this big group)' : ''} — no visible effect. A blend needs about 2 × the voxel size (${fmtLen(voxel * 2)}) to read: raise blend or lower voxel size.${detailNote}${mergeNote}`,
       fixes,
     };
   }
@@ -100,9 +106,38 @@ export function explainPart(part, thing, { buildGroups = null } = {}) {
   if (subtle) addFixes();
   return {
     state: subtle ? 'subtle' : 'fused',
-    text: `${part.op === 'subtract' ? 'Carves out of' : 'Fused with'} ${others} other part${others > 1 ? 's' : ''} in '${g.name}', fillet ${fmtLen(blend)} (${src}; touching parts join with the larger of their two blends).${subtle ? ` Only ${(blend / voxel).toFixed(1)} × the ${fmtLen(voxel)} voxel size: the join will be subtle — about ${fmtLen(voxel * 2)} reads clearly.` : ''}${mergeNote}`,
+    text: `${part.op === 'subtract' ? 'Carves out of' : 'Fused with'} ${others} other part${others > 1 ? 's' : ''} in '${g.name}', fillet ${fmtLen(blend)} (${src}; touching parts join with the larger of their two blends).${subtle ? ` Only ${(blend / voxel).toFixed(1)} × the ${fmtLen(voxel)} voxel size: the join will be subtle — about ${fmtLen(voxel * 2)} reads clearly.` : ''}${detailNote}${mergeNote}`,
     fixes,
   };
+}
+
+/**
+ * Voxel size a part was actually fused at in the last build: the group's (possibly raised) voxel, or
+ * the fine detail cell for a part with fine detail on when the merge made a detail grid for it.
+ */
+export function builtVoxel(part, built, settings) {
+  const req = (settings && settings.voxelSize) || 0.02;
+  if (!built) return req;
+  const per = part && part.detail === true && built.detailVoxels ? built.detailVoxels[part.id] : null;
+  if (per && Number.isFinite(per.voxel)) return per.voxel;
+  if (part && part.detail === true && Number.isFinite(built.detailVoxelSize)) return built.detailVoxelSize;
+  return Number.isFinite(built.voxelSize) ? built.voxelSize : req;
+}
+
+/**
+ * One sentence on what fine detail did for a part in the last Full build ('' when the part has no
+ * fine detail or its group was not fused in that build): the cell used, the one asked for when it was
+ * capped, or that it was not needed because the group's voxel was already as fine.
+ */
+export function fineDetailNote(part, built, settings) {
+  if (!part || part.detail !== true || !built || !Number.isFinite(built.voxelSize)) return '';
+  const coarse = built.voxelSize;
+  const per = built.detailVoxels ? built.detailVoxels[part.id] : null;
+  const asked = per ? per.asked : part.detailVoxel > 0 ? part.detailVoxel : ((settings && settings.voxelSize) || 0.02);
+  if (!(coarse > asked * 1.01)) return `Fine detail: not needed — '${built.name}' was already meshed at ${fmtLen(coarse)}, at or below the ${fmtLen(asked)} asked for.`;
+  const got = per && Number.isFinite(per.voxel) ? per.voxel : Number.isFinite(built.detailVoxelSize) ? built.detailVoxelSize : null;
+  if (got == null || !(got < coarse * 0.99)) return `Fine detail: not applied in the last build (${fmtLen(asked)} asked for; see the build notes), meshed at ${fmtLen(coarse)}.`;
+  return `Fine detail: fused at ${fmtLen(got)}${got > asked * 1.05 ? ` (${fmtLen(asked)} asked for, capped)` : ''} (the rest of '${built.name}' at ${fmtLen(coarse)}).`;
 }
 
 /** Distinct colours for the "show groups" overlay (index = group order). */
@@ -113,7 +148,7 @@ export const groupColor = (i) => GROUP_PALETTE[((i % GROUP_PALETTE.length) + GRO
 export function blendKey(thing) {
   const s = (thing && thing.settings) || {};
   const parts = (thing && thing.parts) || [];
-  return JSON.stringify([s.voxelSize, s.blend, s.groups || null, parts.map((p) => [p.id, groupOf(p), p.merge !== false, p.blend ?? null, p.op])]);
+  return JSON.stringify([s.voxelSize, s.blend, s.groups || null, parts.map((p) => [p.id, groupOf(p), p.merge !== false, p.blend ?? null, p.op, p.detail === true, p.detail === true ? p.detailVoxel ?? null : null])]);
 }
 
 /** A free group name based on `base` ('group1', 'knob2', ...). */

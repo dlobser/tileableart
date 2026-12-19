@@ -65,6 +65,7 @@
         <button id="gz-rotate" class="seg" title="Rotate (E)">Rot</button>
         <button id="gz-scale" class="seg" title="Scale (R)">Scale</button>
       </span>
+      <button id="gz-spine" title="Spine points mode (K): every spine shows its points; click (Shift / Ctrl toggles) or drag a box to select points of several spines, then W / E / R moves them together. Soft selection (falloff) is in the Spines list. Parts are not picked in this mode.">Spine pts</button>
       <select id="opt-pivot" title="Pivot for rotating / scaling SEVERAL selected parts with the gizmo (one part always uses its own pivot; Centre pivot = C)">
         <option value="center">pivot: selection centre</option>
         <option value="average">pivot: average of parts</option>
@@ -89,6 +90,10 @@
       <section class="panel">
         <h3>Planes</h3>
         <div id="planes-panel"></div>
+      </section>
+      <section class="panel">
+        <h3 title="Spine deformers: a line drawn down the middle of some parts that bends them when you move its points">Spines</h3>
+        <div id="spines-panel"></div>
       </section>
       <section class="panel">
         <h3>Library</h3>
@@ -184,9 +189,21 @@
           </ul>
         </details>
 
+        <details><summary>Spines (bending a finished model)</summary>
+          <ul>
+            <li><b>Make one:</b> select the parts (or a whole group) to bend, press <b>+ Spine</b> (Spines list) or set the pad's draw target to <b>new spine</b>, and drag one line down their middle on any plane, free 3D too. It is assigned to the selection; with nothing selected it bends nothing until you add targets.</li>
+            <li><b>Bend:</b> click the spine in the Spines list, click its points in the 3D view (Shift adds) and move, rotate or scale them with the gizmo. One drag is one undo step. Del removes the selected points.</li>
+            <li><b>Several spines at once:</b> press <kbd>K</kbd> (or <b>Spine pts</b>) and every spine shows its points. Click a point (Shift or Ctrl toggles), drag a box to select points on several spines (Shift adds, Ctrl removes), <kbd>Ctrl</kbd>+<kbd>A</kbd> selects all, <kbd>Esc</kbd> clears. <kbd>W</kbd> <kbd>E</kbd> <kbd>R</kbd> move them together. Parts are not picked or moved in this mode; right-drag orbits. <kbd>Esc</kbd> again or <kbd>K</kbd> leaves.</li>
+            <li><b>Soft selection:</b> tick <b>falloff</b> in the Spines list. Nearby unselected points follow the move partly, less the further they are, nothing beyond the radius (orange rings). <kbd>[</kbd> <kbd>]</kbd> or Alt+wheel change the radius, also while dragging.</li>
+            <li><b>Inspector → Spine:</b> targets (parts or groups, × removes), <b>radius</b> (how far it reaches; unlimited by default), <b>fade</b> (how far fused neighbours follow at the join), twist and scale at the selected points, add or remove points, reset to rest.</li>
+            <li>The sketch pad still shows and edits the unbent outlines. Paint is laid on the bent surface. Touch-up strokes stay where they were painted.</li>
+          </ul>
+        </details>
+
         <details><summary>Part settings (right panel)</summary>
           <ul>
             <li><b>Grouping &amp; blending:</b> which group the part belongs to, whether it fuses, and its own blend (fillet) size. The box under the slider explains what the part is currently doing. Blending only shows in a Full build.</li>
+            <li><b>Fine detail:</b> a big fused model gets a coarser voxel than the one you set (the grid has a size cap), which melts small details such as fingers away. Tick <b>fine detail</b> on the small part and the area around it, joins included, is fused at your voxel size in a finer grid. Slower builds; Full build only. Parts with it show a ◆ in the list. <b>detail voxel</b> (under it) sets that part's own size: smaller for extra-fine parts (works even when the voxel was not raised), larger for cheaper detail; at most 8 × finer than the group's voxel.</li>
             <li><b>Outline:</b> resample, smooth and simplify the curve.</li>
             <li><b>Inflate:</b> how thick the part is and how it is rounded.</li>
             <li><b>Bend / twist / flare:</b> curve the flat shape in the third direction. Each has its own pivot (x, y, z) and orientation.</li>
@@ -233,9 +250,13 @@
             <tr><td><kbd>M</kbd></td><td>mirrored copy across X</td></tr>
             <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>duplicate</td></tr>
             <tr><td><kbd>Del</kbd></td><td>delete the selection</td></tr>
+            <tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>parent: move the selected parts into the group of the part selected last (select the parts, Ctrl+click the group, then Ctrl+P or the Parent button). Double-click a part or group name in the list to rename it</td></tr>
+            <tr><td><kbd>H</kbd> / <kbd>Alt</kbd>+<kbd>H</kbd></td><td>hide / show the selected parts (left out of the build); show all. The eye icons in the part list do the same; Alt+click an eye to show only that part</td></tr>
+            <tr><td>▸ / ▾</td><td>collapse / expand a group in the part list (the list only, not the model; remembered per document). Alt+click collapses or expands every group</td></tr>
             <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>select all parts (or all points, over the pad)</td></tr>
             <tr><td><kbd>B</kbd></td><td>full build</td></tr>
             <tr><td><kbd>P</kbd>, <kbd>[</kbd> <kbd>]</kbd></td><td>touch-up paint, brush size</td></tr>
+            <tr><td><kbd>K</kbd></td><td>spine points: select and move points of several spines (<kbd>[</kbd> <kbd>]</kbd> or Alt+wheel: falloff radius)</td></tr>
             <tr><td><kbd>L</kbd> + drag</td><td>move the light</td></tr>
             <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>undo / redo</td></tr>
             <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>save</td></tr>

@@ -5,6 +5,9 @@
 //             -> bakeTexture -> bakeVertexColors -> LODs (planLODs + materializeLOD)
 //   (geometry + unwrap + tangents, AO and LOD topology are cacheable across builds via `cache`)
 //
+// Hidden parts (part.hidden === true, the outliner's eye) are left out of every stage, exactly as if
+// they were not in the Thing, but keep their index: mesh.partIds still index thing.parts.
+//
 // Blending rules (what the editor should tell the user; see also stats.groups / stats.warnings):
 //   - Parts become one output mesh per `group`. A group is MERGED (SDF smooth union + isosurface)
 //     if ANY of its parts has merge:true; otherwise it is RAW (the parts' own meshes, concatenated,
@@ -15,6 +18,12 @@
 //     0.4 x voxelSize, so carves stay crisp). Two parts join with the LARGER of their two radii.
 //   - The fillet is ~blend/4 deep: a blend below about one voxel (settings.voxelSize, or the
 //     coarser cell the merge had to fall back to) has no visible effect; about two voxels reads.
+//   - Fine detail (part.detail): when a fused set's voxel had to be raised (grid size cap), the area
+//     around each such part (its joins included) is meshed at the requested settings.voxelSize in a
+//     nested fine grid (iso/merge.js); stats.groups[].detailVoxelSize is the cell used there, and the
+//     blend warnings judge detail parts against it. part.detailVoxel asks for another cell for that
+//     part's area (finer, even when the voxel was not raised, or coarser and cheaper);
+//     stats.groups[].detailVoxels[partId] = { asked, voxel } says what each detail part got.
 //
 // Pure JS. Namespace imports (instead of named ones) so a module that is missing an export
 // fails at call time with a readable message rather than at link time.
@@ -31,6 +40,7 @@ import { RNG } from '../core/rng.js';
 import { computeNormals, mergeMeshes, vertexCount, triangleCount } from '../core/mesh.js';
 import { hexToRgb } from '../core/color.js';
 import { normalizeThing, DEFAULT_GROUP, fuseSetOf } from './defaults.js';
+import { applySpinesToMeshes, spinesKey } from '../deform/spine.js';
 
 export { normalizeThing, DEFAULT_SETTINGS, DEFAULT_INFLATE, DEFAULT_AO_SETTINGS, DEFAULT_DUMMY, VERTEX_COLOR_MODES, MAX_LODS } from './defaults.js';
 
@@ -56,14 +66,19 @@ export function stageRng(seed, label) {
   return new RNG(seed).fork(String(label));
 }
 
+/** A part the user hid (eye icon): left out of every build stage, as if it were not there. */
+export const isHidden = (p) => !!(p && p.hidden === true);
+
 /**
  * Parts by fuse set (in first-appearance order): one entry per output mesh. groupsMap is
  * settings.groups (see defaults.js fuseSetOf); without it every group is its own set.
+ * Hidden parts are left out (a set whose parts are all hidden has no entry).
  * Returns [{ name, merged, indices:[partIndex] }].
  */
 export function groupParts(parts, groupsMap) {
   const map = new Map();
   parts.forEach((p, i) => {
+    if (isHidden(p)) return;
     const g = fuseSetOf(p, groupsMap);
     if (!map.has(g)) map.set(g, { name: g, indices: [] });
     map.get(g).indices.push(i);
@@ -94,8 +109,17 @@ function errMsg(e) {
 //   cache.ao       = { key, ao: Float32Array[] per mesh, catchers }
 // Keys are the JSON of everything that affects the stage, so equality is exact (no hash collisions).
 
-/** Everything that affects geometry + UVs (+ vertex colours): parts, voxel/blend/jank/decimate, texture size, seed. */
+/**
+ * Everything that affects geometry + UVs (+ vertex colours): parts, voxel/blend/jank/decimate, texture size,
+ * seed, and the spines that change something (a Thing without effective spines keeps its old key).
+ */
 export function geometryKey(thing) {
+  const sk = spinesKey(thing);
+  return mergeKey(thing) + (sk ? '|spines|' + sk : '');
+}
+
+/** geometryKey without the spines: what the parts -> fused meshes stage depends on. */
+export function mergeKey(thing) {
   const s = thing.settings || {};
   return JSON.stringify({
     seed: thing.seed,
@@ -103,6 +127,9 @@ export function geometryKey(thing) {
     parts: (thing.parts || []).map((p) => ({
       id: p.id, outline: p.outline, transform: p.transform, inflate: p.inflate, deform: p.deform,
       op: p.op, group: p.group, merge: p.merge, blend: p.blend, color: p.color,
+      ...(isHidden(p) ? { hidden: true } : {}), // only when hidden, so visible documents keep their old key
+      ...(p.detail === true ? { detail: true } : {}), // fine detail: likewise only when on
+      ...(p.detail === true && p.detailVoxel > 0 ? { detailVoxel: p.detailVoxel } : {}),
     })),
   });
 }
@@ -146,6 +173,7 @@ function groupInfo(g, parts, settings) {
     mergedBy: g.merged ? ps.filter((p) => p.merge !== false).map((p) => p.id) : [],
     voxelSize: null,
     blend: g.merged ? settings.blend : null, // default radius for parts without their own blend
+    ...(g.merged && ps.some((p) => p.detail === true) ? { detailParts: ps.filter((p) => p.detail === true).map((p) => p.id) } : {}),
     partBlends: g.merged ? ps.filter((p) => p.blend != null || p.op === 'subtract').map((p) => ({
       id: p.id, name: p.name, op: p.op,
       blend: p.blend != null ? p.blend : 0.4 * settings.voxelSize, explicit: p.blend != null,
@@ -180,8 +208,13 @@ export function blendWarnings(thing, partMeshes, groups, groupStats) {
       continue;
     }
     const voxel = Number.isFinite(st.voxelSize) ? st.voxelSize : settings.voxelSize;
+    // fine detail parts were meshed (with their joins) on the finer detail grid
+    const fine = Number.isFinite(st.detailVoxelSize) ? st.detailVoxelSize : null;
+    const per = st.detailVoxels || null; // { [partId]: { asked, voxel } } when the merge reported it
+    const voxelOf = (p) => (p.detail === true && per && per[p.id] ? per[p.id].voxel : fine != null && p.detail === true ? fine : voxel);
     if (voxel > settings.voxelSize * 1.01) {
-      add('voxel-raised', 'info', g.name, [], `group '${g.name}' was meshed at voxel ${fmtM(voxel)} instead of ${fmtM(settings.voxelSize)} (grid size cap): blends and details below that are lost`);
+      const det = ps.filter((p) => p.detail === true);
+      add('voxel-raised', 'info', g.name, [], `group '${g.name}' was meshed at voxel ${fmtM(voxel)} instead of ${fmtM(settings.voxelSize)} (grid size cap): blends and details below that are lost${fine != null ? `, except around the ${det.length} fine detail part${det.length > 1 ? 's' : ''} (meshed at ${fmtM(fine)})` : ': tick "fine detail" on small detailed parts to keep them at the requested size'}`);
     }
     const offParts = ps.filter((p) => p.merge === false);
     if (offParts.length) {
@@ -198,17 +231,20 @@ export function blendWarnings(thing, partMeshes, groups, groupStats) {
       const usesDefault = adds.filter((p) => p.blend == null);
       if (usesDefault.length) {
         const k = settings.blend;
+        // judged at the coarse voxel unless every part using the default is a fine detail part
+        const voxel = Math.max(...usesDefault.map(voxelOf));
         if (k < voxel) add('blend-below-voxel', 'warn', g.name, [], `default blend ${fmtM(k)} (settings.blend) is below the voxel size ${fmtM(voxel)} in group '${g.name}' and will have no visible effect`);
         else if (k < 2 * voxel) add('blend-subtle', 'info', g.name, [], `default blend ${fmtM(k)} (settings.blend) is only ${(k / voxel).toFixed(1)} voxels in group '${g.name}' (voxel ${fmtM(voxel)}): joins will be subtle; about ${fmtM(2 * voxel)} or more reads clearly`);
       }
       for (const p of adds) {
         if (p.blend == null) continue;
         const k = p.blend;
+        const voxel = voxelOf(p);
         if (k < voxel) add('blend-below-voxel', 'warn', g.name, [p], `blend ${fmtM(k)} on ${nm(p)} is below the voxel size ${fmtM(voxel)} and will have no visible effect`);
         else if (k < 2 * voxel) add('blend-subtle', 'info', g.name, [p], `blend ${fmtM(k)} on ${nm(p)} is only ${(k / voxel).toFixed(1)} voxels (voxel ${fmtM(voxel)}): the fillet will be subtle; about ${fmtM(2 * voxel)} or more reads clearly`);
       }
     }
-    const crisp = subs.filter((p) => (p.blend != null ? p.blend : 0.4 * settings.voxelSize) < voxel);
+    const crisp = subs.filter((p) => (p.blend != null ? p.blend : 0.4 * settings.voxelSize) < voxelOf(p));
     if (crisp.length) {
       add('carve-crisp', 'info', g.name, crisp, `${crisp.length} carve${crisp.length > 1 ? 's' : ''} in group '${g.name}' (${crisp.slice(0, 3).map(nm).join(', ')}${crisp.length > 3 ? ' ...' : ''}) use${crisp.length > 1 ? '' : 's'} a blend below the voxel size, so carved edges stay crisp (by design for subtract parts); give the part a blend of ${fmtM(2 * voxel)} or more to round them`);
     }
@@ -229,8 +265,8 @@ export function blendWarnings(thing, partMeshes, groups, groupStats) {
   return out;
 }
 
-/** Geometry stages: parts -> groups (merge / concat) -> unwrap. Pure function of the Thing. */
-function buildGeometry(thing, progress, errors, timings) {
+/** Parts -> one mesh per fuse set (merge / concat), before spines and unwrap. Pure function of the Thing. */
+function buildMerged(thing, progress, errors, timings) {
   const { parts, settings, seed } = thing;
 
   // ---- per part --------------------------------------------------------------------------
@@ -240,6 +276,7 @@ function buildGeometry(thing, progress, errors, timings) {
   progress('parts', 0, parts.length);
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
+    if (isHidden(part)) { progress('parts', i + 1, parts.length); continue; } // hidden: never built
     try {
       const m = buildPartMesh(part, partRng(seed, part.id));
       if (!m || !m.positions || !m.indices || m.indices.length < 3) throw new Error('empty mesh');
@@ -270,6 +307,7 @@ function buildGeometry(thing, progress, errors, timings) {
     }
     let mesh = null;
     let voxelUsed = null;
+    let detail = null; // fine-detail report of the merge (iso mesh.detail)
     const gt = now();
     if (g.merged) {
       try {
@@ -284,6 +322,8 @@ function buildGeometry(thing, progress, errors, timings) {
           ...(parts[i].blend != null
             ? { blend: parts[i].blend }
             : parts[i].op === 'subtract' ? { blend: 0.4 * settings.voxelSize } : {}),
+          ...(parts[i].detail === true ? { detail: true, name: parts[i].name || parts[i].id } : {}),
+          ...(parts[i].detail === true && parts[i].detailVoxel > 0 ? { detailVoxel: parts[i].detailVoxel } : {}),
         }));
         mesh = mergeMeshesIso(inputs, {
           voxelSize: settings.voxelSize,
@@ -292,10 +332,12 @@ function buildGeometry(thing, progress, errors, timings) {
           decimateDetail: settings.decimateDetail,
           jank: settings.jank,
           maxCells: 4e6, // keeps peak memory around 200 MB so builds are safe in a browser worker
+          detailMaxCells: 2e6, // fine detail regions: about 60 MB more on top
           rng: stageRng(seed, 'merge:' + g.name),
         });
         if (!mesh || !mesh.positions || !mesh.indices || mesh.indices.length < 3) throw new Error('merge produced an empty mesh');
         voxelUsed = Number.isFinite(mesh.voxelSize) ? mesh.voxelSize : settings.voxelSize;
+        if (mesh.detail) detail = mesh.detail;
       } catch (e) {
         errors.push({ stage: 'merge', group: g.name, message: errMsg(e) + ' (fell back to raw part meshes)' });
         if (typeof console !== 'undefined') console.warn(`[meshcrusher] merge of group ${g.name} failed: ${errMsg(e)}`);
@@ -319,11 +361,72 @@ function buildGeometry(thing, progress, errors, timings) {
     }
     mesh.name = g.name;
     meshes.push(mesh);
-    groupStats.push({ ...gInfo, voxelSize: voxelUsed, triangles: triangleCount(mesh), ms: Math.round(now() - gt) });
+    groupStats.push({
+      ...gInfo, voxelSize: voxelUsed,
+      ...(detail ? {
+        detailVoxelSize: detail.regions ? detail.voxelSize : null, detailRegions: detail.regions, detailCells: detail.cells, detailNotes: detail.warnings.slice(),
+        detailVoxels: Object.fromEntries((detail.parts || []).filter((r) => parts[r.partId]).map((r) => [parts[r.partId].id, { asked: r.asked, voxel: r.voxelSize }])),
+      } : {}),
+      triangles: triangleCount(mesh), ms: Math.round(now() - gt),
+    });
     progress('merge', gi + 1, groups.length);
   });
   timings.merge = now() - ts;
   const warnings = blendWarnings(thing, partMeshes, groups, groupStats);
+  for (const st of groupStats) {
+    for (const msg of st.detailNotes || []) {
+      warnings.push({ code: 'detail', level: 'warn', group: st.name, parts: st.detailParts || [], message: `group '${st.name}': ${msg}` });
+    }
+  }
+  const hidden = parts.filter(isHidden);
+  if (hidden.length) {
+    warnings.push({
+      code: 'hidden-parts', level: 'info', group: null, parts: hidden.map((p) => p.id),
+      message: `${hidden.length} hidden part${hidden.length > 1 ? 's' : ''} left out of the build${hidden.length <= 3 ? ` (${hidden.map((p) => `'${p.name}'`).join(', ')})` : ''}`,
+    });
+  }
+  return {
+    meshes, groupStats, warnings,
+    partsBuilt: partMeshes.filter(Boolean).length,
+    partTriangles: partMeshes.reduce((a, m) => a + (m ? triangleCount(m) : 0), 0),
+  };
+}
+
+/**
+ * Geometry stages: parts -> groups (merge / concat) -> spines -> unwrap. Pure function of the Thing.
+ * The fused meshes before the spines are kept in cache.merged (keyed by mergeKey), so editing a spine
+ * re-runs only the warp, the unwrap and what follows.
+ */
+function buildGeometry(thing, progress, errors, timings, cache = null) {
+  const mKey = mergeKey(thing);
+  let merged;
+  if (cache && cache.merged && cache.merged.key === mKey) {
+    const c = cache.merged;
+    merged = { ...c.merged, meshes: c.merged.meshes.map(copyMesh), groupStats: c.merged.groupStats.map(cloneJSON), warnings: c.merged.warnings.map(cloneJSON) };
+    errors.push(...c.errors.map((e) => ({ ...e })));
+    timings.parts = 0; timings.merge = 0;
+    progress('parts', thing.parts.length, thing.parts.length);
+    progress('merge', merged.groupStats.length, merged.groupStats.length);
+  } else {
+    const mErrors = [];
+    merged = buildMerged(thing, progress, mErrors, timings);
+    errors.push(...mErrors);
+    if (cache) cache.merged = { key: mKey, merged: { ...merged, meshes: merged.meshes.map(copyMesh), groupStats: merged.groupStats.map(cloneJSON), warnings: merged.warnings.map(cloneJSON) }, errors: mErrors.map((e) => ({ ...e })) };
+  }
+  const { settings } = thing;
+  let { meshes } = merged;
+  const { groupStats, warnings } = merged;
+
+  // ---- spine deformers: warp the fused meshes (before the unwrap, so paint follows the bent surface) --
+  let ts = now();
+  let spinesWarped = 0;
+  try {
+    spinesWarped = applySpinesToMeshes(meshes, thing);
+  } catch (e) {
+    errors.push({ stage: 'spines', message: errMsg(e) });
+    if (typeof console !== 'undefined') console.warn(`[meshcrusher] spines failed: ${errMsg(e)}`);
+  }
+  timings.spines = now() - ts;
 
   // ---- unwrap ----------------------------------------------------------------------------
   ts = now();
@@ -355,9 +458,9 @@ function buildGeometry(thing, progress, errors, timings) {
   timings.tangents = now() - ts;
 
   return {
-    meshes, unwrapped, groupStats, warnings,
-    partsBuilt: partMeshes.filter(Boolean).length,
-    partTriangles: partMeshes.reduce((a, m) => a + (m ? triangleCount(m) : 0), 0),
+    meshes, unwrapped, groupStats, warnings, spinesWarped,
+    partsBuilt: merged.partsBuilt,
+    partTriangles: merged.partTriangles,
   };
 }
 
@@ -395,13 +498,13 @@ export function buildThing(thingIn, { texture = true, onProgress, cache } = {}) 
     const c = cache.geometry;
     geo = { ...c.geo, meshes: c.geo.meshes.map(copyMesh), groupStats: c.geo.groupStats.map(cloneJSON), warnings: c.geo.warnings.map(cloneJSON) };
     errors.push(...c.errors.map((e) => ({ ...e })));
-    for (const k of ['parts', 'merge', 'unwrap', 'tangents']) timings[k] = 0;
+    for (const k of ['parts', 'merge', 'spines', 'unwrap', 'tangents']) timings[k] = 0;
     progress('parts', thing.parts.length, thing.parts.length);
     progress('merge', geo.groupStats.length, geo.groupStats.length);
     progress('unwrap', 1, 1);
   } else {
     const geoErrors = [];
-    geo = buildGeometry(thing, progress, geoErrors, timings);
+    geo = buildGeometry(thing, progress, geoErrors, timings, useCache ? cache : null);
     errors.push(...geoErrors);
     if (useCache) {
       cache.geometry = {
@@ -524,6 +627,7 @@ export function buildThing(thingIn, { texture = true, onProgress, cache } = {}) 
 
   const stats = {
     parts: thing.parts.length,
+    hiddenParts: thing.parts.filter(isHidden).length, // left out of the build (part.hidden)
     partsBuilt: geo.partsBuilt,
     groups: geo.groupStats,
     warnings: geo.warnings,
@@ -532,6 +636,7 @@ export function buildThing(thingIn, { texture = true, onProgress, cache } = {}) 
     vertices: meshes.reduce((a, m) => a + vertexCount(m), 0),
     partTriangles: geo.partTriangles,
     unwrapped,
+    spinesWarped: geo.spinesWarped || 0, // output meshes the spine deformers changed
     textured: !!image,
     catchers: catchers.length,
     vertexColors: meshes.some((m) => m.vcolors) ? settings.vertexColors : 'none',

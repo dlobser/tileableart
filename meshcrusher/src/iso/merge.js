@@ -21,16 +21,35 @@
 //     of the add inputs whose boxes it touches), not from the largest blend in the group.
 //  4. Surface Nets extraction, colour/partId sampled at vertices, uneven QEM decimation,
 //     slight seeded wobble along normals, normals recomputed.
+//
+// Fine detail (inputs with detail: true whose asked cell - their own detailVoxel, else voxelSize -
+// is below the coarse cell actually used, e.g. because maxCells raised it):
+// around each such input (its bbox + 1.5 x its effective blend + 3 coarse cells, in whole coarse
+// cells; boxes closer than 3 cells merged, a merged box takes the smallest asked cell) the same
+// accumulation runs again on a fine grid of coarse/R cells (R = ceil(coarse / asked), 2..8, per
+// region; the largest R lowered first if the regions would exceed detailMaxCells, regions dropped
+// as a last resort, with warnings). Blend radii are metres, so
+// fillets keep their real size. Within DETAIL_SHELL coarse cells of the region boundary the fine
+// field fades (smoothstep) into the trilinear interpolant of the coarse field, so on the boundary
+// both levels agree exactly and the coarse surface continues into the fine one without a crack.
+// Two-level Surface Nets (twolevel.js) meshes it in one piece; attributes are sampled from the level
+// a vertex lives in, decimation weights fine-region edges by (coarse/local cell)^4 so the fine
+// region is not collapsed first, and the wobble amplitude uses the local cell size.
+// Without such inputs none of this runs: output is unchanged.
 
 import { RNG, fbm3 } from '../core/rng.js';
 import { computeNormals } from '../core/mesh.js';
 import { meshToSdf } from './sdf.js';
-import { extractSurfaceInternal } from './surfacenets.js';
+import { extractSurfaceInternal, prepareField } from './surfacenets.js';
+import { extractTwoLevel, fixFineCheckerboards, isClosedOriented } from './twolevel.js';
 import { decimateMesh } from './decimate.js';
 import { emptyMesh, seedFrom } from './util.js';
 
 const COLOR_WIDEN = 1.7;   // colour bleed radius relative to the geometric blend radius
 const COLOR_WOBBLE = 0.9;  // noise offset of the colour boundary, in units of blend radius
+const DETAIL_MAX_CELLS = 2e6; // fine lattice points over all detail regions of one merge (~32 B each while meshing)
+const DETAIL_MAX_RATIO = 8;   // finest detail cell = coarse cell / 8
+const DETAIL_SHELL = 1;       // coarse cells over which a region's fine field fades into the coarse one
 
 /**
  * @param {Array<{mesh:Mesh, op?:'add'|'subtract', color?:number[], partId?:number, blend?:number}>} inputs
@@ -40,6 +59,7 @@ const COLOR_WOBBLE = 0.9;  // noise offset of the colour boundary, in units of b
 export function mergeMeshesIso(inputs, options = {}) {
   const {
     voxelSize = 0.02, blend = 0.03, decimate = 0.5, decimateDetail = 0, jank = 0.5, maxCells = 6e6,
+    detailMaxCells = DETAIL_MAX_CELLS,
   } = options || {};
   const rng = options && options.rng && typeof options.rng.next === 'function' ? options.rng : new RNG(1);
   const seedColor = seedFrom(rng, 77);
@@ -99,7 +119,296 @@ export function mergeMeshesIso(inputs, options = {}) {
   const touched = new Uint8Array(N);
   const noiseScale = 1 / Math.max(maxBlend * 2.5, cell * 4);
 
-  const applyInput = (it, subtract) => {
+  const applyInput = makeApplier({ origin, dims, cell, acc, kNear, colr, pid, touched, bandFor, noiseScale, seedColor });
+
+  for (const it of adds) applyInput(it, false);
+  for (const it of subs) applyInput(it, true);
+
+  // ---- fine detail: nested fine grids around detail inputs when the voxel had to be raised
+  const reqCell = Number.isFinite(voxelSize) && voxelSize > 0 ? voxelSize : 0.02;
+  let detailInfo = null;
+  const askOf = (it) => (it.detailVoxel > 0 ? it.detailVoxel : reqCell);
+  if (items.some((it) => it.detail && cell > askOf(it) * 1.01)) {
+    const res = mergeDetail({
+      items, adds, subs, grid, cell, askOf, acc, colr, pid, touched, maxBlend, noiseScale, seedColor, seedWobble, decRng,
+      decimate, decimateDetail, jank, detailMaxCells,
+    });
+    if (res.mesh) return res.mesh;
+    detailInfo = res.info; // no region could be meshed: the uniform coarse surface, with the reason
+  }
+
+  // ---- surface
+  const surf = extractSurfaceInternal(acc, grid);
+  const V = surf.positions.length / 3;
+  if (!V || !surf.indices.length) return emptyMesh();
+  const colors = new Float32Array(V * 3);
+  const partIds = new Uint16Array(V);
+  sampleAttributes(surf.positions, grid, colr, pid, touched, adds[0], colors, partIds);
+  let mesh = { positions: surf.positions, indices: surf.indices, colors, partIds };
+
+  // ---- uneven decimation
+  const ratio = Number.isFinite(decimate) ? Math.max(0, Math.min(0.95, decimate)) : 0.5;
+  const jk = Number.isFinite(jank) ? Math.max(0, Math.min(1.5, jank)) : 0.5;
+  if (ratio > 0.001) mesh = decimateMesh(mesh, { ratio, jank: jk, detail: decimateDetail, rng: decRng });
+  else computeNormals(mesh);
+
+  // ---- wobble along normals (<= 0.15 cell)
+  if (jk > 0) {
+    const p = mesh.positions, n = mesh.normals;
+    const amp = 0.15 * cell * Math.min(1, jk);
+    const wr = new RNG(seedWobble);
+    const ns = noiseScale * 1.7;
+    for (let v = 0; v < p.length / 3; v++) {
+      const x = p[v * 3], y = p[v * 3 + 1], z = p[v * 3 + 2];
+      const smooth = (fbm3(x * ns, y * ns, z * ns, seedWobble, 2) - 0.5) * 2;
+      const w = amp * Math.max(-1, Math.min(1, 0.6 * smooth + 0.4 * (wr.next() * 2 - 1)));
+      p[v * 3] += n[v * 3] * w; p[v * 3 + 1] += n[v * 3 + 1] * w; p[v * 3 + 2] += n[v * 3 + 2] * w;
+    }
+  }
+  computeNormals(mesh);
+  mesh.voxelSize = cell;
+  if (detailInfo) mesh.detail = detailInfo;
+  return mesh;
+}
+
+const fmtCm = (v) => `${Math.round(v * 1000) / 10} cm`;
+const smooth01 = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+/**
+ * Fine-detail merge (see the header). Returns { mesh } or, when no region could be meshed,
+ * { info } for the caller's uniform fallback. info / mesh.detail =
+ *   { voxelSize (finest fine cell used, m), ratio (largest R), regions, cells (fine lattice points),
+ *   boxes [{ lo, hi, R, voxelSize, asked, partIds }] (coarse lattice indices), dims (coarse grid),
+ *   parts [{ partId, asked, voxelSize }] (every detail input; voxelSize = the cell its area was meshed
+ *   at, the coarse one when it was not refined), warnings: string[] }.
+ */
+function mergeDetail(c) {
+  const { items, adds, subs, grid, cell, askOf, acc, colr, pid, touched, maxBlend, noiseScale, seedColor, seedWobble, decRng } = c;
+  const { origin, dims } = grid;
+  const warnings = [];
+  const detailItems = items.filter((it) => it.detail);
+  const partsReport = (boxesUsed) => detailItems.map((it) => {
+    const b = boxesUsed.find((x) => x.partIds.includes(it.partId));
+    return { partId: it.partId, asked: askOf(it), voxelSize: b ? cell / b.R : cell };
+  });
+  const info = () => ({ voxelSize: cell, ratio: 1, regions: 0, cells: 0, boxes: [], dims: dims.slice(), parts: partsReport([]), warnings });
+  const fmtAsk = (b) => {
+    const names = b.partIds.map((id) => { const it = detailItems.find((x) => x.partId === id); return it && it.name ? `'${it.name}'` : `#${id}`; });
+    return `${names.length > 3 ? names.slice(0, 3).join(', ') + ` +${names.length - 3}` : names.join(', ')}`;
+  };
+  const prep = prepareField(acc, grid);
+  if (!prep) return { info: info() };
+
+  // ---- regions: boxes of whole coarse cells (coarse lattice indices, closed)
+  let boxes = [];
+  for (const it of detailItems) {
+    const ask = askOf(it);
+    if (!(cell > ask * 1.01)) continue; // the coarse cell is already as fine as asked: not refined
+    const pad = 1.5 * it.kEff + (DETAIL_SHELL + 2) * cell;
+    const lo = [0, 0, 0], hi = [0, 0, 0];
+    let ok = true;
+    for (let k = 0; k < 3; k++) {
+      lo[k] = Math.max(0, Math.floor((it.min[k] - pad - origin[k]) / cell));
+      hi[k] = Math.min(dims[k] - 1, Math.ceil((it.max[k] + pad - origin[k]) / cell));
+      if (hi[k] - lo[k] < 1) ok = false;
+    }
+    if (ok) boxes.push({ lo, hi, ask, partIds: [it.partId] });
+  }
+  // merge boxes closer than 3 coarse cells on every axis: a coarse cell may border one region only
+  for (let changed = true, guard = 0; changed && guard < 10000; guard++) {
+    changed = false;
+    for (let a = 0; a < boxes.length && !changed; a++) {
+      for (let b = a + 1; b < boxes.length && !changed; b++) {
+        const A = boxes[a], B = boxes[b];
+        if ([0, 1, 2].every((k) => B.lo[k] - A.hi[k] <= 2 && A.lo[k] - B.hi[k] <= 2)) {
+          for (let k = 0; k < 3; k++) { A.lo[k] = Math.min(A.lo[k], B.lo[k]); A.hi[k] = Math.max(A.hi[k], B.hi[k]); }
+          A.ask = Math.min(A.ask, B.ask);
+          for (const id of B.partIds) if (!A.partIds.includes(id)) A.partIds.push(id);
+          boxes.splice(b, 1);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (!boxes.length) return { info: info() };
+
+  // ---- refinement ratio per region (from its smallest asked cell) and the cell budget
+  for (const b of boxes) {
+    b.R0 = Math.max(2, Math.min(DETAIL_MAX_RATIO, Math.ceil(cell / b.ask - 1e-9)));
+    b.R = b.R0;
+    if (cell / b.R0 > b.ask * 1.05) warnings.push(`fine detail around ${fmtAsk(b)} is capped at 1/${DETAIL_MAX_RATIO} of the ${fmtCm(cell)} voxel (${fmtCm(cell / b.R0)}), coarser than the ${fmtCm(b.ask)} asked for`);
+  }
+  const budget = Number.isFinite(c.detailMaxCells) && c.detailMaxCells > 0 ? c.detailMaxCells : DETAIL_MAX_CELLS;
+  const pts = (b, r) => (r * (b.hi[0] - b.lo[0]) + 1) * (r * (b.hi[1] - b.lo[1]) + 1) * (r * (b.hi[2] - b.lo[2]) + 1);
+  const total = () => boxes.reduce((t, b) => t + pts(b, b.R), 0);
+  // over budget: lower the finest regions together (one step at a time), then drop the largest
+  while (total() > budget) {
+    const top = Math.max(...boxes.map((b) => b.R));
+    if (top <= 2) break;
+    for (const b of boxes) if (b.R === top) b.R--;
+  }
+  const dropped = [];
+  while (boxes.length && total() > budget) {
+    let big = 0;
+    for (let i = 1; i < boxes.length; i++) if (pts(boxes[i], boxes[i].R) > pts(boxes[big], boxes[big].R)) big = i;
+    dropped.push(boxes.splice(big, 1)[0]);
+  }
+  for (const b of boxes) if (b.R < b.R0) warnings.push(`fine detail around ${fmtAsk(b)} was coarsened to ${fmtCm(cell / b.R)} (instead of ${fmtCm(cell / b.R0)}, ${fmtCm(b.ask)} asked for) to stay within the fine-detail cell budget: make the fine detail parts smaller or fewer`);
+  if (dropped.length) warnings.push(`${dropped.length} fine detail region${dropped.length > 1 ? 's' : ''} (${dropped.map(fmtAsk).join('; ')}) too large for the fine-detail cell budget, meshed at the coarse ${fmtCm(cell)} voxel`);
+  if (!boxes.length) return { info: info() };
+
+  // ---- fine fields
+  const regions = [];
+  let cells = 0;
+  for (const b of boxes) {
+    const R = b.R, fcell = cell / R;
+    const bandForF = (k) => Math.max(3 * fcell, 2 * COLOR_WIDEN * k + 2 * fcell, (COLOR_WIDEN + COLOR_WOBBLE) * k + 2 * fcell);
+    const fd = [0, 1, 2].map((k) => R * (b.hi[k] - b.lo[k]) + 1);
+    const forigin = [0, 1, 2].map((k) => origin[k] + b.lo[k] * cell);
+    const NF = fd[0] * fd[1] * fd[2];
+    cells += NF;
+    const facc = new Float32Array(NF).fill(bandForF(maxBlend));
+    const fcolr = new Float32Array(NF * 3), fpid = new Uint16Array(NF), ftouched = new Uint8Array(NF);
+    const apply = makeApplier({
+      origin: forigin, dims: fd, cell: fcell, acc: facc, kNear: new Float32Array(NF), colr: fcolr, pid: fpid, touched: ftouched,
+      bandFor: bandForF, noiseScale, seedColor,
+    });
+    for (const it of adds) apply(it, false);
+    for (const it of subs) apply(it, true);
+    const finside = new Uint8Array(NF);
+    fadeToCoarse(facc, finside, fd, b.lo, R, prep.f, grid, fcell);
+    fixFineCheckerboards(facc, finside, fd, R, 1e-6 * fcell);
+    regions.push({
+      lo: b.lo, hi: b.hi, R, fcell, f: facc, inside: finside,
+      grid: { origin: forigin, dims: fd, cell: fcell }, colr: fcolr, pid: fpid, touched: ftouched,
+      wlo: forigin, whi: forigin.map((v, k) => v + (fd[k] - 1) * fcell),
+    });
+  }
+
+  // ---- surface
+  const surf = extractTwoLevel(prep, grid, regions);
+  const V = surf.positions.length / 3;
+  if (!V || !surf.indices.length) return { info: info() };
+  if (!surf.ok || !isClosedOriented(surf.indices, V)) {
+    warnings.push('fine detail meshing produced an open surface here, so this fused mesh fell back to the coarse voxel (please report the model)');
+    return { info: info() };
+  }
+  const colors = new Float32Array(V * 3);
+  const partIds = new Uint16Array(V);
+  sampleLevel(surf, -1, grid, colr, pid, touched, adds[0], colors, partIds);
+  regions.forEach((r, ri) => sampleLevel(surf, ri, r.grid, r.colr, r.pid, r.touched, adds[0], colors, partIds));
+  let mesh = { positions: surf.positions, indices: surf.indices, colors, partIds };
+
+  // local cell size: the fine cell inside a region, fading to the coarse one across the shell
+  const shellW = DETAIL_SHELL * cell;
+  const localCell = (x, y, z) => {
+    let lc = cell;
+    for (const r of regions) {
+      const d = Math.min(x - r.wlo[0], r.whi[0] - x, y - r.wlo[1], r.whi[1] - y, z - r.wlo[2], r.whi[2] - z);
+      if (!(d > 0)) continue;
+      const v = cell + (r.fcell - cell) * smooth01(d / shellW);
+      if (v < lc) lc = v;
+    }
+    return lc;
+  };
+
+  // ---- uneven decimation (fine-region edges cost as much as coarse edges of the same cell count)
+  const ratio = Number.isFinite(c.decimate) ? Math.max(0, Math.min(0.95, c.decimate)) : 0.5;
+  const jk = Number.isFinite(c.jank) ? Math.max(0, Math.min(1.5, c.jank)) : 0.5;
+  if (ratio > 0.001) {
+    const weights = new Float32Array(V);
+    for (let v = 0; v < V; v++) weights[v] = (cell / localCell(mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2])) ** 4;
+    mesh = decimateMesh(mesh, { ratio, jank: jk, detail: c.decimateDetail, rng: decRng, weights });
+  } else computeNormals(mesh);
+
+  // ---- wobble along normals (<= 0.15 local cell)
+  if (jk > 0) {
+    const p = mesh.positions, n = mesh.normals;
+    const ampK = 0.15 * Math.min(1, jk);
+    const wr = new RNG(seedWobble);
+    const ns = noiseScale * 1.7;
+    for (let v = 0; v < p.length / 3; v++) {
+      const x = p[v * 3], y = p[v * 3 + 1], z = p[v * 3 + 2];
+      const smooth = (fbm3(x * ns, y * ns, z * ns, seedWobble, 2) - 0.5) * 2;
+      const w = ampK * localCell(x, y, z) * Math.max(-1, Math.min(1, 0.6 * smooth + 0.4 * (wr.next() * 2 - 1)));
+      p[v * 3] += n[v * 3] * w; p[v * 3 + 1] += n[v * 3 + 1] * w; p[v * 3 + 2] += n[v * 3 + 2] * w;
+    }
+  }
+  computeNormals(mesh);
+  mesh.voxelSize = cell;
+  mesh.detail = {
+    voxelSize: Math.min(...boxes.map((b) => cell / b.R)), ratio: Math.max(...boxes.map((b) => b.R)), regions: regions.length, cells,
+    boxes: boxes.map((b) => ({ lo: b.lo.slice(), hi: b.hi.slice(), R: b.R, voxelSize: cell / b.R, asked: b.ask, partIds: b.partIds.slice() })),
+    dims: dims.slice(), parts: partsReport(boxes), warnings,
+  };
+  return { mesh };
+}
+
+/**
+ * Region field from its fine accumulation: NaN -> outside; within DETAIL_SHELL coarse cells of the
+ * region boundary the value fades (smoothstep) into the trilinear interpolant of the prepared coarse
+ * field, which it equals exactly on the boundary (lerp weights of exactly 0 there).
+ */
+function fadeToCoarse(fv, inside, fd, lo, R, cf, grid, fcell) {
+  const [nx, ny, nz] = grid.dims;
+  const sxy = nx * ny;
+  const [fx, fy, fz] = fd;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  // coarse cell index + fraction along one axis for fine index I (exact at lattice points)
+  const split = (I, l, n) => {
+    let ci = l + Math.floor(I / R), t = (I - (ci - l) * R) / R;
+    if (ci > n - 2) { ci = n - 2; t = 1; }
+    return [ci, t];
+  };
+  let idx = 0;
+  for (let K = 0; K < fz; K++) {
+    const dz = Math.min(K, fz - 1 - K);
+    const [ck, tz] = split(K, lo[2], nz);
+    for (let J = 0; J < fy; J++) {
+      const dy = Math.min(J, fy - 1 - J, dz);
+      const [cj, ty] = split(J, lo[1], ny);
+      for (let I = 0; I < fx; I++, idx++) {
+        let v = fv[idx];
+        if (!(v === v)) v = fcell;
+        const dB = Math.min(I, fx - 1 - I, dy) / R; // coarse cells to the region boundary
+        if (dB < DETAIL_SHELL) {
+          const [ci, tx] = split(I, lo[0], nx);
+          const g = ci + nx * (cj + ny * ck);
+          const c00 = lerp(cf[g], cf[g + 1], tx), c10 = lerp(cf[g + nx], cf[g + nx + 1], tx);
+          const c01 = lerp(cf[g + sxy], cf[g + sxy + 1], tx), c11 = lerp(cf[g + sxy + nx], cf[g + sxy + nx + 1], tx);
+          const cI = lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz);
+          v = cI + (v - cI) * smooth01(dB / DETAIL_SHELL);
+        }
+        fv[idx] = v;
+        inside[idx] = v < 0 ? 1 : 0;
+      }
+    }
+  }
+}
+
+/** sampleAttributes for the vertices of one level (level -1 = coarse, else a region index). */
+function sampleLevel(surf, level, grid, colr, pid, touched, fallback, colors, partIds) {
+  const L = surf.level, P = surf.positions;
+  const list = [];
+  for (let v = 0; v < L.length; v++) if (L[v] === level) list.push(v);
+  if (!list.length) return;
+  const sub = new Float32Array(list.length * 3);
+  list.forEach((v, i) => { sub[i * 3] = P[v * 3]; sub[i * 3 + 1] = P[v * 3 + 1]; sub[i * 3 + 2] = P[v * 3 + 2]; });
+  const sc = new Float32Array(list.length * 3), sp = new Uint16Array(list.length);
+  sampleAttributes(sub, grid, colr, pid, touched, fallback, sc, sp);
+  list.forEach((v, i) => { colors[v * 3] = sc[i * 3]; colors[v * 3 + 1] = sc[i * 3 + 1]; colors[v * 3 + 2] = sc[i * 3 + 2]; partIds[v] = sp[i]; });
+}
+
+/**
+ * The accumulation step for one grid (coarse, or a detail region's fine grid): returns
+ * applyInput(item, subtract) which adds / carves one input into ctx.acc with the smooth-min /
+ * smooth-max, colour bleed and partId rules described at the top of this file.
+ */
+function makeApplier(ctx) {
+  const { origin, dims, cell, acc, kNear, colr, pid, touched, bandFor, noiseScale, seedColor } = ctx;
+  const nx = dims[0], ny = dims[1];
+  return (it, subtract) => {
     // sub-box (grid-aligned) around this input
     const lo = [0, 0, 0], hi = [0, 0, 0];
     const bandI = bandFor(it.kEff);
@@ -202,40 +511,6 @@ export function mergeMeshesIso(inputs, options = {}) {
     }
   };
 
-  for (const it of adds) applyInput(it, false);
-  for (const it of subs) applyInput(it, true);
-
-  // ---- surface
-  const surf = extractSurfaceInternal(acc, grid);
-  const V = surf.positions.length / 3;
-  if (!V || !surf.indices.length) return emptyMesh();
-  const colors = new Float32Array(V * 3);
-  const partIds = new Uint16Array(V);
-  sampleAttributes(surf.positions, grid, colr, pid, touched, adds[0], colors, partIds);
-  let mesh = { positions: surf.positions, indices: surf.indices, colors, partIds };
-
-  // ---- uneven decimation
-  const ratio = Number.isFinite(decimate) ? Math.max(0, Math.min(0.95, decimate)) : 0.5;
-  const jk = Number.isFinite(jank) ? Math.max(0, Math.min(1.5, jank)) : 0.5;
-  if (ratio > 0.001) mesh = decimateMesh(mesh, { ratio, jank: jk, detail: decimateDetail, rng: decRng });
-  else computeNormals(mesh);
-
-  // ---- wobble along normals (<= 0.15 cell)
-  if (jk > 0) {
-    const p = mesh.positions, n = mesh.normals;
-    const amp = 0.15 * cell * Math.min(1, jk);
-    const wr = new RNG(seedWobble);
-    const ns = noiseScale * 1.7;
-    for (let v = 0; v < p.length / 3; v++) {
-      const x = p[v * 3], y = p[v * 3 + 1], z = p[v * 3 + 2];
-      const smooth = (fbm3(x * ns, y * ns, z * ns, seedWobble, 2) - 0.5) * 2;
-      const w = amp * Math.max(-1, Math.min(1, 0.6 * smooth + 0.4 * (wr.next() * 2 - 1)));
-      p[v * 3] += n[v * 3] * w; p[v * 3 + 1] += n[v * 3 + 1] * w; p[v * 3 + 2] += n[v * 3 + 2] * w;
-    }
-  }
-  computeNormals(mesh);
-  mesh.voxelSize = cell;
-  return mesh;
 }
 
 function sanitizeInputs(inputs, defBlend) {
@@ -264,6 +539,9 @@ function sanitizeInputs(inputs, defBlend) {
       mesh: inp.mesh, op: inp.op === 'subtract' ? 'subtract' : 'add', color,
       partId: Number.isFinite(inp.partId) ? Math.max(0, Math.min(65535, inp.partId | 0)) : 0,
       blend: bl, min, max,
+      ...(inp.detail === true ? { detail: true } : {}),
+      ...(inp.detail === true && Number.isFinite(inp.detailVoxel) && inp.detailVoxel > 0 ? { detailVoxel: +inp.detailVoxel } : {}),
+      ...(typeof inp.name === 'string' && inp.name ? { name: inp.name } : {}),
     });
   }
   return out;

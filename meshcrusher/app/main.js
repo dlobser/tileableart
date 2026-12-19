@@ -19,6 +19,8 @@ import { RNG } from '../src/core/rng.js';
 import * as api from './api.js';
 import * as exporter from './exporter.js';
 import { sectionOpen } from './controls.js';
+import { SpinesPanel, targetsFromSelection, moveSpinePoints, nextSpineId, describeTargets, loadSpineFalloff, saveSpineFalloff, cleanSpineFalloff } from './spinePanel.js';
+import { spinesKey, resampleStroke, removeSpinePoints, SPINE_FADE } from '../src/deform/spine.js';
 
 const AUTOSAVE_KEY = 'meshcrusher.autosave.v1';
 
@@ -56,6 +58,8 @@ const state = {
   driverRule: null,      // id of the paint rule whose weight is previewed in the viewport
   driverData: null,      // { key, meshes: [{driver: Float32Array}] } from the worker for the current full build
   showGroups: false,
+  spineMode: false,                   // "Spine points" mode (K)
+  spineFalloff: loadSpineFalloff(),   // soft selection { on, radius, shape } (localStorage, not the document)
 };
 
 let lastFull = null; // { key, geomKey, result }
@@ -67,6 +71,8 @@ try {
   viewport = new Viewport($('#viewport'), store, {
     requestPreview: (seed, parts) => client.run('preview', { type: 'preview', seed, parts }, { cancelPrevious: true }),
     onHint: (msg) => setStatus(msg),
+    moveSpinePoints: (moves, opts) => moveSpinePoints(store, moves, opts),
+    onFalloffWheel: (k) => setSpineFalloff({ radius: state.spineFalloff.radius * k }),
     onLod: (i) => {
       if (!viewport) return;
       const tris = viewport.lodTriangles(i);
@@ -82,6 +88,7 @@ try {
 } catch (e) {
   reportError(e, 'viewport (WebGL) failed to start');
 }
+if (viewport) viewport.setSpineFalloff(state.spineFalloff);
 
 const ops = {
   addPart: guard(() => addPart(), 'add part'),
@@ -113,6 +120,7 @@ const ops = {
   teddy: () => state.teddy,
   previewInfo: (id) => { const d = viewport ? viewport.getPreviewData(id) : null; return d && d.info ? d.info : null; },
   deformOpen: (open) => setDeformOpen(open),
+  removeSpine: guard((id) => removeSpine(id), 'delete spine'),
 };
 
 /** Inspector "Bend / twist / flare" section open: the pad and the viewport show the deformer axis. */
@@ -128,7 +136,17 @@ const planes = new PlanesPanel($('#planes-panel'), store, {
   addPlane: guard(() => addDummy('plane'), 'add plane'),
   remove: guard((id) => store.update('delete plane', (d) => { d.dummies = (d.dummies || []).filter((q) => q.id !== id); }), 'delete plane'),
 });
+const spinesPanel = new SpinesPanel($('#spines-panel'), store, {
+  drawSpine: guard(() => startSpineDraw(), 'draw spine'),
+  remove: guard((id) => removeSpine(id), 'delete spine'),
+  pointMode: () => state.spineMode,
+  setPointMode: guard((on) => setSpineMode(on), 'spine points mode'),
+  falloff: () => state.spineFalloff,
+  setFalloff: guard((patch) => setSpineFalloff(patch), 'spine falloff'),
+  selectAllPoints: guard(() => selectAllSpinePoints(), 'select all spine points'),
+});
 const sketch = new SketchPad($('#sketch'), store, {
+  createSpine: guard((pts) => createSpine(pts), 'new spine'),
   getPreviewData: (id) => (viewport ? viewport.getPreviewData(id) : null),
   teddy: () => state.teddy,
   outlines: () => loadOptional('../src/library/outlines.js', 'src/library/outlines.js'),
@@ -173,13 +191,15 @@ loadOptional('../src/surface/paint.js', 'src/surface/paint.js (painter options)'
 /** Everything a full build depends on. */
 const buildKey = () => {
   const t = store.thing;
-  return JSON.stringify([t.seed, t.settings, t.parts, t.touchups || [], t.dummies || [], state.texture]);
+  const sk = spinesKey(t); // only spines that change something (a document without them keeps its key)
+  return JSON.stringify([t.seed, t.settings, t.parts, t.touchups || [], t.dummies || [], state.texture, ...(sk ? [sk] : [])]);
 };
 /** Only what changes geometry / UVs (paint, AO, touch-ups and planes excluded). */
 const geomKey = () => {
   const t = store.thing;
   const { paint, ao, paintRules, vertexColors, lods, ...geo } = t.settings || {};
-  return JSON.stringify([t.seed, geo, t.parts.map(({ paintOverride, ...p }) => p)]);
+  const sk = spinesKey(t);
+  return JSON.stringify([t.seed, geo, t.parts.map(({ paintOverride, ...p }) => p), ...(sk ? [sk] : [])]);
 };
 
 // autosave: ≥ 1 s idle, never while a gizmo drag / paint stroke is in progress
@@ -209,7 +229,7 @@ function flushDragDeferred() {
 
 store.subscribe((kind, info) => {
   if (kind === 'doc') {
-    if (viewport && viewport.gizmoDragging && info && info.label === 'transform') { onDocDuringDrag(); return; }
+    if (viewport && viewport.gizmoDragging && info && (info.label === 'transform' || info.label === 'move spine points')) { onDocDuringDrag(); return; }
     onDoc(info);
   } else if (kind === 'select') {
     if (viewport) viewport.onSelect();
@@ -217,6 +237,10 @@ store.subscribe((kind, info) => {
     planes.render();
     inspector.onSelect();
     sketch.onSelect();
+  } else if (kind === 'spine') {
+    if (viewport) viewport.onSpine();
+    spinesPanel.render();
+    inspector.onSpine();
   } else if (kind === 'saved') {
     syncTopbar();
   }
@@ -241,6 +265,7 @@ function onDoc(info) {
     }
     parts.render();
     planes.render();
+    spinesPanel.render();
     inspector.onDoc();
     sketch.onDoc();
     paintTool.refreshCount();
@@ -473,6 +498,7 @@ async function runFull({ force = false } = {}) {
     renderBuildNotes(s);
     showBlendHint(false);
     inspector.refresh(); // blend explanations (built voxel sizes), LOD triangle counts
+    parts.render(); // fine-detail tooltips name the built cell
     if (state.driverRule || state.rulesOpen) fetchDrivers().then(() => refreshDriverPreview());
     const extra = [result.meshes.some((m) => m.ao || m.aoColor) ? 'AO' : '', result.catchers.length ? `${result.catchers.length} shadow catcher(s)` : '',
       result.lods && result.lods.length ? `${result.lods.length} LOD${result.lods.length > 1 ? 's' : ''}` : '',
@@ -733,6 +759,106 @@ function addDummy(kind) {
   setStatus(`Added ${dm.name}${dm.catchShadow ? ' (catches a contact shadow)' : ''} — move it with the gizmo; the scale handles change its size`);
 }
 
+// ---- spine deformers ---------------------------------------------------------------------------
+
+const SPINE_POINTS = 6; // control points a drawn spine line is resampled to
+
+/** "+ Spine": the sketch pad draws the next line as a spine for the current selection. */
+function startSpineDraw() {
+  sketch.setMode('draw');
+  sketch.target = 'spine';
+  if (sketch.targetSel) sketch.targetSel.value = 'spine';
+  sketch._syncDepthUi();
+  sketch._updateHint();
+  sketch.redraw(true);
+  const n = store.selectedParts.length;
+  setStatus(n
+    ? `Spine: drag one line down the middle of the ${n} selected part${n > 1 ? 's' : ''} in the sketch pad (any plane, free 3D too)`
+    : 'Spine: select the parts (or a group) it should bend first, then drag one line down their middle in the sketch pad', n ? 'info' : 'warn');
+}
+
+/** A drawn line (world points) -> a new spine assigned to the selected parts / whole groups. */
+function createSpine(world) {
+  const pts = resampleStroke(world, SPINE_POINTS).map((p) => p.map((v) => round(v, 5)));
+  if (pts.length < 2) { setStatus('That line is too short for a spine', 'warn'); return null; }
+  const targets = targetsFromSelection(store);
+  const id = nextSpineId(store.thing);
+  const name = 'spine ' + id.replace(/^s/, '');
+  store.update('new spine', (d) => {
+    d.spines = Array.isArray(d.spines) ? d.spines : [];
+    d.spines.push({
+      id, name, enabled: true,
+      rest: pts.map((p) => p.slice()), points: pts.map((p) => p.slice()),
+      twist: pts.map(() => 0), scale: pts.map(() => 1),
+      targets, radius: null, fade: SPINE_FADE,
+    });
+  }, { spine: { spineId: id, points: [] } });
+  const nT = targets.groups.length + targets.parts.length;
+  if (nT) setStatus(`${name}: bends ${describeTargets(store.thing, targets)} — click its points in the 3D view and move them (W / E / R)`, 'ok');
+  else setStatus(`${name} affects nothing until targets are added (select parts, then Inspector → Spine → add selection)`, 'warn');
+  return id;
+}
+
+function removeSpine(id) {
+  const s = store.getSpine(id);
+  if (!s) return;
+  store.update('delete spine', (d) => { d.spines = (d.spines || []).filter((q) => q.id !== id); });
+  setStatus(`Deleted ${s.name} (Ctrl+Z brings it back)`);
+}
+
+/** Del with spine points selected: remove them (each spine keeps at least 2). */
+function removeSelectedSpinePoints() {
+  const by = new Map();
+  for (const q of store.spinePointList) { if (!by.has(q.spineId)) by.set(q.spineId, []); by.get(q.spineId).push(q.index); }
+  let n = 0, kept = 0;
+  store.update('remove spine points', (d) => {
+    for (const s of d.spines || []) {
+      const ii = by.get(s.id);
+      if (!ii) continue;
+      if (s.points.length - ii.length < 2) { kept += ii.length; continue; }
+      Object.assign(s, removeSpinePoints(s, ii));
+      n += ii.length;
+    }
+  }, { spine: { points: [] } });
+  setStatus(kept ? `Removed ${n} spine point${n === 1 ? '' : 's'}; a spine keeps at least 2 points` : `Removed ${n} spine point${n === 1 ? '' : 's'}`, kept ? 'warn' : 'ok');
+}
+
+/**
+ * "Spine points" mode (K / toolbar "Spine pts"): every spine's points are shown and selectable across
+ * spines; the part selection is left alone. Leaving it keeps only the inspected spine's points selected.
+ */
+function setSpineMode(on) {
+  on = !!on && !!viewport;
+  if (state.spineMode === on) return;
+  state.spineMode = on;
+  if (viewport) viewport.setSpineMode(on);
+  $('#gz-spine')?.classList.toggle('on', on);
+  if (!on) store.selectSpine(store.spineId); // drop the other spines' (now hidden) points
+  spinesPanel.render();
+  const n = (store.thing.spines || []).length;
+  if (on) setStatus(n ? 'Spine points: click a point (Shift / Ctrl toggles), drag a box to select across spines (Shift adds, Ctrl removes), Ctrl+A all, Esc clears · W / E / R move them · right-drag orbits · K leaves' : 'Spine points: there are no spines yet (+ Spine in the Spines list) · K leaves', n ? 'info' : 'warn');
+  else setStatus('Spine points mode off');
+}
+
+/** Soft-selection settings (UI state, remembered in this browser). */
+function setSpineFalloff(patch) {
+  const prev = state.spineFalloff;
+  state.spineFalloff = cleanSpineFalloff({ ...prev, ...patch });
+  saveSpineFalloff(state.spineFalloff);
+  if (viewport) viewport.setSpineFalloff(state.spineFalloff);
+  spinesPanel.render();
+  const f = state.spineFalloff;
+  if (patch && 'radius' in patch) setStatus(`Falloff radius ${round(f.radius * 100, 1)} cm`);
+  else if (patch && 'on' in patch) setStatus(f.on ? `Soft selection on: points within ${round(f.radius * 100, 1)} cm of the selected ones follow (${f.shape})${state.spineMode ? '' : ' — in the Spine points mode (K)'}` : 'Soft selection off');
+}
+
+function selectAllSpinePoints() {
+  if (!viewport) return;
+  if (!state.spineMode) setSpineMode(true);
+  const n = viewport.selectAllSpinePoints();
+  if (!n) setStatus('No spine points to select', 'warn');
+}
+
 // ---- touch-up paint --------------------------------------------------------------------------
 
 const paintBtn = $('#btn-paint');
@@ -960,6 +1086,7 @@ on('#gz-select', 'click', () => setGizmo('select'));
 on('#gz-translate', 'click', () => setGizmo('translate'));
 on('#gz-rotate', 'click', () => setGizmo('rotate'));
 on('#gz-scale', 'click', () => setGizmo('scale'));
+on('#gz-spine', 'click', () => setSpineMode(!state.spineMode));
 
 // multi-selection rotate / scale pivot (remembered)
 const PIVOT_KEY = 'meshcrusher.pivotMode.v1';
@@ -1150,17 +1277,20 @@ window.addEventListener('keydown', guard((e) => {
   if (ctrl && (k === 'y' || k === 'Y')) { e.preventDefault(); store.redo(); return; }
   if (ctrl && (k === 's' || k === 'S')) { e.preventDefault(); save().catch((err) => reportError(err, 'save')); return; }
   if (ctrl && (k === 'd' || k === 'D')) { e.preventDefault(); duplicateSelection(); return; }
+  if (ctrl && !e.shiftKey && !e.altKey && (k === 'p' || k === 'P')) { e.preventDefault(); parts.parentSelection(); return; } // Ctrl+P: parent to the last-selected part's group
   if (ctrl && (k === 'a' || k === 'A')) {
     if (e.defaultPrevented) return; // the focused sketch pad already selected all its points
     e.preventDefault();
     if (sketch.isHovered() && sketch.selectAllPoints()) return;
+    if (state.spineMode) { selectAllSpinePoints(); return; } // Spine points mode: every point, never parts
     store.setSelection(store.thing.parts.map((p) => p.id));
     return;
   }
+  if (e.altKey && !ctrl && !e.shiftKey && (e.code === 'KeyH' || k === 'h' || k === 'H')) { e.preventDefault(); parts.showAll(); return; } // Alt+H: show all
   if (ctrl || e.altKey) return;
   const sketchFocused = sketch.hasFocus();
   switch (k) {
-    case 'Delete': case 'Backspace': if (!sketchFocused) { e.preventDefault(); removeSelection(); } break;
+    case 'Delete': case 'Backspace': if (!sketchFocused) { e.preventDefault(); if (store.spinePts.size) removeSelectedSpinePoints(); else if (!state.spineMode) removeSelection(); } break;
     case 'w': case 'W': setGizmo('translate'); break;
     case 'e': case 'E': setGizmo('rotate'); break;
     case 'r': case 'R': setGizmo('scale'); break;
@@ -1169,10 +1299,24 @@ window.addEventListener('keydown', guard((e) => {
     case 'f': case 'F': if (viewport) viewport.focus(); break;
     case 'm': case 'M': mirrorSelection(); break;
     case 'p': case 'P': setPaint(!state.paint); break;
-    case '[': if (state.paint) paintTool.scaleRadius(1 / 1.25); break;
-    case ']': if (state.paint) paintTool.scaleRadius(1.25); break;
+    case 'k': case 'K': setSpineMode(!state.spineMode); break;
+    case 'h': case 'H': parts.toggleSelectedHidden(); break;
+    case '[':
+      if (state.paint) paintTool.scaleRadius(1 / 1.25);
+      else if (state.spineMode && state.spineFalloff.on) setSpineFalloff({ radius: state.spineFalloff.radius / 1.25 });
+      break;
+    case ']':
+      if (state.paint) paintTool.scaleRadius(1.25);
+      else if (state.spineMode && state.spineFalloff.on) setSpineFalloff({ radius: state.spineFalloff.radius * 1.25 });
+      break;
     case 'b': case 'B': if (state.mode !== 'full') setMode('full'); else runFull({ force: true }); break;
-    case 'Escape': if (state.paint) setPaint(false); else store.select(null); break;
+    case 'Escape':
+      if (state.paint) setPaint(false);
+      else if (store.spinePts.size) store.setSpinePoints([]);
+      else if (state.spineMode) setSpineMode(false); // nothing left to clear: leave the Spine points mode
+      else if (store.spineId) store.selectSpine(null);
+      else store.select(null);
+      break;
     default: break;
   }
 }, 'shortcut'));
@@ -1202,4 +1346,4 @@ api.serverInfo().then((i) => { if (i && !i.unityFound) log('Unity project not fo
   .catch((e) => log(e.message, 'warn'));
 
 // handy for debugging from the console
-window.meshcrusher = { store, viewport, sketch, setGizmo, setPivotMode, centrePivotSelected, inspector, parts, library, client, runFull, paintTool, setPaint, setMode, exportTo, state, lastFull: () => lastFull, buildKey, geomKey, ops, previewDriver, fetchDrivers };
+window.meshcrusher = { store, viewport, sketch, spinesPanel, createSpine, removeSpine, startSpineDraw, setSpineMode, setSpineFalloff, setGizmo, setPivotMode, centrePivotSelected, inspector, parts, library, client, runFull, paintTool, setPaint, setMode, exportTo, state, lastFull: () => lastFull, buildKey, geomKey, ops, previewDriver, fetchDrivers };

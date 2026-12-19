@@ -31,7 +31,7 @@ const ORDER = [
   // junk
   'junk_blob', 'junk_pile', 'junk_drawer_contents', 'random_gizmo', 'random_container', 'rubble',
   // plants
-  'bare_tree', 'leafy_tree', 'pine_tree', 'vine_segment', 'berry_cluster', 'bush', 'corn_stalk', 'flower', 'fern', 'cactus', 'reeds', 'potted_plant',
+  'bare_tree', 'leafy_tree', 'pine_tree', 'vine_segment', 'berry_cluster', 'bush', 'corn_stalk', 'flower', 'fern', 'cactus', 'fractal_cactus', 'reeds', 'potted_plant',
 ];
 
 const all = {};

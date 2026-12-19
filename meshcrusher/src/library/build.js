@@ -147,6 +147,11 @@ export function makePart(o) {
   if (part.op === 'subtract' && o.carveBlend != null) part.carveBlend = o.carveBlend;
   // bend / twist / flare in part-local space: { bend, twist, flare, angle, pivot: [x, y] }
   if (o.deform && typeof o.deform === 'object') part.deform = { ...o.deform };
+  // fine detail (see README): fused at its own finer voxel when the group's grid is coarser
+  if (o.detail === true) {
+    part.detail = true;
+    if (Number.isFinite(o.detailVoxel) && o.detailVoxel > 0) part.detailVoxel = o.detailVoxel;
+  }
   return part;
 }
 
@@ -1148,6 +1153,8 @@ export function thing(name, parts, settings = {}, opts = {}) {
       blend: p.op === 'subtract'
         ? r5(p.carveBlend != null ? Math.max(0.0003, p.carveBlend) : Math.max(0.0003, Math.min(p.blend ?? settings.blend ?? 0.02, voxelSize * 0.4)))
         : p.blend == null ? null : r5(p.blend),
+      ...(p.detail === true ? { detail: true } : {}),
+      ...(p.detail === true && Number.isFinite(p.detailVoxel) && p.detailVoxel > 0 ? { detailVoxel: r5(p.detailVoxel) } : {}),
     };
   });
   return {

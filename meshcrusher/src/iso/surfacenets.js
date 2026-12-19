@@ -24,36 +24,13 @@ export function extractSurface(sdf, grid) {
 
 export function extractSurfaceInternal(sdf, grid) {
   const empty = { positions: new Float32Array(0), indices: new Uint32Array(0) };
-  if (!sdf || !grid || !grid.dims) return empty;
+  const prep = prepareField(sdf, grid);
+  if (!prep) return empty;
+  const { f, inside } = prep;
   const nx = grid.dims[0] | 0, ny = grid.dims[1] | 0, nz = grid.dims[2] | 0;
-  const N = nx * ny * nz;
   const cell = +grid.cell;
-  if (nx < 3 || ny < 3 || nz < 3 || sdf.length < N || !(cell > 0)) return empty;
   const o = grid.origin || [0, 0, 0];
   const sxy = nx * ny;
-
-  // working copy: NaN -> outside, border forced outside
-  const f = new Float32Array(N);
-  const inside = new Uint8Array(N);
-  const tiny = 1e-6 * cell;
-  let any = false;
-  for (let k = 0; k < nz; k++) {
-    const bk = k === 0 || k === nz - 1;
-    for (let j = 0; j < ny; j++) {
-      const bj = bk || j === 0 || j === ny - 1;
-      let idx = nx * (j + ny * k);
-      for (let i = 0; i < nx; i++, idx++) {
-        let v = sdf[idx];
-        if (!(v === v)) v = cell;
-        if (bj || i === 0 || i === nx - 1) { if (v <= 0) v = tiny; }
-        f[idx] = v;
-        if (v < 0) { inside[idx] = 1; any = true; }
-      }
-    }
-  }
-  if (!any) return empty;
-
-  fixCheckerboards(f, inside, nx, ny, nz, tiny);
 
   // ---- vertices: one per straddling cube
   const cnx = nx - 1, cny = ny - 1, cnz = nz - 1;
@@ -142,6 +119,41 @@ export function extractSurfaceInternal(sdf, grid) {
   return { positions: pos.slice(0, V * 3), indices: ind.slice(0, I), field: f };
 }
 
+/**
+ * Working copy of the field for extraction: NaN -> outside, the grid border forced outside (so no
+ * sign change touches it), ambiguous checkerboard faces resolved (fixCheckerboards).
+ * @returns {{f: Float32Array, inside: Uint8Array} | null} null for an invalid grid or no inside cell
+ */
+export function prepareField(sdf, grid) {
+  if (!sdf || !grid || !grid.dims) return null;
+  const nx = grid.dims[0] | 0, ny = grid.dims[1] | 0, nz = grid.dims[2] | 0;
+  const N = nx * ny * nz;
+  const cell = +grid.cell;
+  if (nx < 3 || ny < 3 || nz < 3 || sdf.length < N || !(cell > 0)) return null;
+  const f = new Float32Array(N);
+  const inside = new Uint8Array(N);
+  const tiny = 1e-6 * cell;
+  let any = false;
+  for (let k = 0; k < nz; k++) {
+    const bk = k === 0 || k === nz - 1;
+    for (let j = 0; j < ny; j++) {
+      const bj = bk || j === 0 || j === ny - 1;
+      let idx = nx * (j + ny * k);
+      for (let i = 0; i < nx; i++, idx++) {
+        let v = sdf[idx];
+        if (!(v === v)) v = cell;
+        if (bj || i === 0 || i === nx - 1) { if (v <= 0) v = tiny; }
+        f[idx] = v;
+        if (v < 0) { inside[idx] = 1; any = true; }
+      }
+    }
+  }
+  if (!any) return null;
+
+  fixCheckerboards(f, inside, nx, ny, nz, tiny);
+  return { f, inside };
+}
+
 function dist2(p, a, b) {
   const dx = p[a * 3] - p[b * 3], dy = p[a * 3 + 1] - p[b * 3 + 1], dz = p[a * 3 + 2] - p[b * 3 + 2];
   return dx * dx + dy * dy + dz * dz;
@@ -150,7 +162,7 @@ function dist2(p, a, b) {
 /**
  * Resolve faces whose 4 corners alternate in/out/in/out. Repeats until none are left (capped).
  */
-function fixCheckerboards(f, inside, nx, ny, nz, tiny) {
+export function fixCheckerboards(f, inside, nx, ny, nz, tiny) {
   const sxy = nx * ny;
   // face spanned by axes (s1, s2) at corner g: corners g, g+s1, g+s2, g+s1+s2
   const axes = [[nx, sxy], [1, sxy], [1, nx]]; // normal x, y, z

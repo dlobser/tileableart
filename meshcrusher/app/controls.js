@@ -67,7 +67,7 @@ export function slider(label, get, set, opts = {}) {
     const isNull = !mixed && (v === null || v === undefined);
     if (on) { on.indeterminate = mixed; on.checked = autoBox ? isNull && !mixed : !isNull && !mixed; range.disabled = isNull; num.disabled = isNull; }
     range.classList.toggle('mixed', mixed);
-    num.placeholder = mixed ? 'mixed' : isNull ? 'auto' : '';
+    num.placeholder = mixed ? 'mixed' : isNull ? (opts.nullText || 'auto') : '';
     if (mixed) { if (!focused(num)) num.value = ''; if (ro) ro.textContent = 'mixed'; return; }
     if (!isNull) {
       if (!focused(range)) range.value = String(v);

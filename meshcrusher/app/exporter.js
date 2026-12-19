@@ -27,6 +27,8 @@ const vcMode = (thing) => {
 const VC_LABEL = { ao: 'occlusion', paint: 'painted colour × occlusion', none: 'none' };
 const tris = (list) => (list || []).reduce((a, m) => a + (m && m.indices ? m.indices.length / 3 : 0), 0);
 const kTris = (n) => (n >= 10000 ? (n / 1000).toFixed(1) + 'k' : String(Math.round(n)));
+/** Parts hidden with the outliner's eye (the build leaves them out, so the export does too). */
+const hiddenCount = (thing) => ((thing && thing.parts) || []).filter((p) => p && p.hidden).length;
 
 /** What an export contains beyond the textured meshes (for the status line). */
 export function exportExtras(result, thing = null) {
@@ -44,6 +46,8 @@ export function exportExtras(result, thing = null) {
   else parts.push(`vertex colours: ${VC_LABEL[mode]}${mode === 'paint' ? ' (GLB material is texture-less by design; the PNG is still written)' : ao ? '' : ' (no AO in this build)'}`);
   parts.push(result && result.image && result.image.normalMap ? 'normal map: yes' : 'normal map: no');
   if (catchers.length) parts.push(`${catchers.length} shadow catcher${catchers.length > 1 ? 's' : ''} (${catchers.map((c) => c.name).join(', ')})`);
+  const nHidden = hiddenCount(thing);
+  if (nHidden) parts.push(`${nHidden} hidden part${nHidden > 1 ? 's' : ''} left out`);
   return parts.join(' · ');
 }
 
@@ -52,7 +56,10 @@ export async function makeFiles(result, thing, { obj = false } = {}) {
   const { exp, png } = await surface();
   const name = sanitizeName(thing.name);
   const meshes = result.meshes || [];
-  if (!meshes.length) throw new Error('the build produced no meshes');
+  if (!meshes.length) {
+    const n = hiddenCount(thing);
+    throw new Error(n && n === (thing.parts || []).length ? 'nothing to export: every part is hidden (Alt+H shows all)' : 'the build produced no meshes');
+  }
   const image = result.image || null;
   const catchers = Array.isArray(result.catchers) ? result.catchers : [];
   const lods = Array.isArray(result.lods) ? result.lods.filter((s) => Array.isArray(s) && s.length) : [];

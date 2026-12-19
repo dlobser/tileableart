@@ -73,7 +73,7 @@ export class SketchPad {
     this.hooks = hooks; // { getPreviewData(id), teddy(), outlines() }
     this.view = { cx: 0, cy: 0.3, scale: 300 };
     this.mode = 'draw'; // start ready to draw: a newcomer's first move is a stroke
-    this.target = 'new';         // draw target: 'replace' | 'new'
+    this.target = 'new';         // draw target: 'replace' | 'new' | 'spine' (an open stroke -> spine deformer)
     this.plane = 'front';        // plane for new parts
     this.anchor = 'origin';      // 'origin' | 'selection'
     this.free = { yaw: 0, pitch: 0, target: [0, 0, 0] }; // plane 'free': camera angles (degrees) and the point it turns about
@@ -122,7 +122,7 @@ export class SketchPad {
     };
     this.modeEdit = el('button', { class: 'seg', text: 'Edit', title: 'Click another part to select it. Edit points: drag a point, click an edge to insert, drag on empty canvas to box-select (Shift adds, Ctrl/Alt removes, Ctrl+A all); 2+ selected points get a move / scale / rotate box. Del / right-click removes, double-click or S toggles sharp', onclick: () => this.setMode('edit') });
     this.modeDraw = el('button', { class: 'seg on', text: 'Draw', title: 'Draw a closed freehand outline. A click without dragging selects the part under it (Shift / Ctrl adds or removes)', onclick: () => this.setMode('draw') });
-    this.targetSel = sel({ new: 'new part', replace: 'replace outline' }, this.target, (v) => { this.target = v; this._fitFor = undefined; this._syncDepthUi(); this._updateHint(); this.redraw(true); }, 'What a drawn stroke does');
+    this.targetSel = sel({ new: 'new part', replace: 'replace outline', spine: 'new spine' }, this.target, (v) => { this.target = v; this._fitFor = undefined; this._syncDepthUi(); this._updateHint(); this.redraw(true); }, 'What a drawn stroke does. "new spine": draw one open line down the middle of the selected parts; it becomes a spine deformer assigned to them (drag its points in the 3D view to bend them)');
     this.planeSel = sel(Object.fromEntries(Object.entries(PLANES).map(([k, v]) => [k, v.label])), this.plane, (v) => this.setPlane(v), 'Plane for new parts. "free 3D": turn the view with right-drag (or Alt+drag) and draw on the plane facing you.');
     this.depthR = el('input', { type: 'range', min: -1, max: 1, step: 0.005, value: 0, class: 'sk-depth', title: 'Depth of the drawing plane: how far it is pushed along its normal (towards you = +). The bright lines show where it cuts the existing parts. Shift+wheel in the pad also moves it.' });
     this.depthN = el('input', { type: 'number', class: 'num', step: 1, value: 0, title: 'Plane depth in cm (any value)' });
@@ -234,7 +234,7 @@ export class SketchPad {
     const ed = this.mode === 'edit' ? this.editing() : null;
     const bend = ed && this._deformShown(ed) ? 'bend axis (magenta): drag ◇ = pivot, ● = axis angle (Shift 15°) · ' : '';
     const t = this.mode === 'draw'
-      ? `Draw: drag a closed loop · ${pan}`
+      ? (this.target === 'spine' ? `Draw: drag one open line down the middle of the selected parts (it becomes a spine) · ${pan}` : `Draw: drag a closed loop · ${pan}`)
       : `Edit: ${bend}drag point · click edge = insert · drag empty = box-select (Shift +, Ctrl/Alt −) · Ctrl+A all · 2+ points: drag box = move (Shift: one axis), handles = scale (Shift uniform, Alt about centre), knob = rotate (Shift 15°) · Del · S sharp · ${pan}`;
     if (this.hint.title === t) return;
     this.hint.title = t;
@@ -245,7 +245,7 @@ export class SketchPad {
   /** Transform of the plane being shown. */
   frameTransform() {
     const sel = this.store.selected;
-    if (this.mode === 'draw' && this.target === 'new') return this.newPartTransform();
+    if (this.drawsNew()) return this.newPartTransform();
     if (sel) return sel.transform;
     return this.newPartTransform();
   }
@@ -263,9 +263,11 @@ export class SketchPad {
   }
 
   /** The pad shows the free 3D plane (drawing new parts on a plane you can turn). */
-  freeActive() { return this.plane === 'free' && this.mode === 'draw' && this.target === 'new'; }
+  freeActive() { return this.plane === 'free' && this.drawsNew(); }
+  /** Draw mode making something new on a plane (a part, or a spine line). */
+  drawsNew() { return this.mode === 'draw' && (this.target === 'new' || this.target === 'spine'); }
   /** The depth control applies (new parts on a fixed or free plane, not on the selection's plane). */
-  depthActive() { return this.mode === 'draw' && this.target === 'new' && !(this.anchor === 'selection' && this.plane !== 'free' && this.store.selected); }
+  depthActive() { return this.drawsNew() && !(this.anchor === 'selection' && this.plane !== 'free' && this.store.selected); }
 
   setPlane(v) {
     if (!PLANES[v]) return;
@@ -308,7 +310,7 @@ export class SketchPad {
 
   editing() {
     // the part whose outline is edited / replaced (null when drawing new parts)
-    if (this.mode === 'draw' && this.target === 'new') return null;
+    if (this.drawsNew()) return null;
     return this.store.selected;
   }
 
@@ -427,6 +429,7 @@ export class SketchPad {
     const [x, y] = local;
     let best = null;
     for (const p of this.store.thing.parts) {
+      if (p.hidden) continue; // hidden parts are not pickable (select them in the outliner)
       const data = getData(p.id);
       if (!data || !data.positions || !data.indices) continue;
       const M = multiplyMatrices(inv, composeMatrix(p.transform));
@@ -649,6 +652,7 @@ export class SketchPad {
       let ext = 0;
       for (const q of s) ext = Math.max(ext, Math.hypot(q[0] - s[0][0], q[1] - s[0][1]) * this.view.scale);
       if (ext < 4) { const [px, py] = this._evtPos(e); this._pickClick(e, px, py); this.redraw(true); return; }
+      if (this.target === 'spine') { this._finishSpineStroke(s); this.redraw(); return; }
       this._finishStroke(s);
       this.redraw();
       return;
@@ -1258,6 +1262,24 @@ export class SketchPad {
     this._clearSel();
   }
 
+  /** target 'spine': the open stroke, mapped into the world through the pad's plane, becomes a spine. */
+  _finishSpineStroke(raw) {
+    if (raw.length < 2) return;
+    const b = bounds(raw);
+    if (Math.hypot(b.maxX - b.minX, b.maxY - b.minY) * this.view.scale < 12) { log('Stroke too small for a spine', 'warn'); return; }
+    const M = composeMatrix(this.frameTransform());
+    const world = raw.map((p) => [0, 1, 2].map((k) => M[k] * p[0] + M[4 + k] * p[1] + M[12 + k]));
+    const id = this.hooks.createSpine ? this.hooks.createSpine(world) : null;
+    if (id) {
+      // one line = one spine: the next stroke makes a part again (no second spine by accident)
+      this.target = 'new';
+      if (this.targetSel) this.targetSel.value = 'new';
+      this._fitFor = undefined;
+      this._syncDepthUi();
+      this._updateHint();
+    }
+  }
+
   _finishStroke(raw) {
     if (raw.length < 4) return;
     const b = bounds(raw);
@@ -1445,7 +1467,8 @@ export class SketchPad {
       ctx.lineWidth = 2;
       ctx.beginPath();
       this.stroke.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); });
-      ctx.closePath();
+      if (this.target !== 'spine') ctx.closePath(); // a spine is an open line
+      ctx.strokeStyle = this.target === 'spine' ? '#3fe0c5' : '#7fd4ff';
       ctx.stroke();
     }
     if (this.symmetry) {
@@ -1464,7 +1487,10 @@ export class SketchPad {
     const sel = this.store.selected;
     let txt;
     if (this.mode === 'draw') {
-      txt = this.target === 'new'
+      const nSel = this.store.selectedParts.length;
+      txt = this.target === 'spine'
+        ? `Draw: one line down the middle → spine for ${nSel ? `${nSel} selected part${nSel > 1 ? 's' : ''}` : 'nothing (select parts first, or add targets later)'}`
+        : this.target === 'new'
         ? `Draw: new part on ${this.plane === 'free' ? `free 3D · turn ${round(this.free.yaw, 0)}° tilt ${round(-this.free.pitch, 0)}°` : this.anchor === 'selection' && sel ? 'selection plane' : PLANES[this.plane].label}${this.depthActive() && this.depth ? ` · depth ${round(this.depth * 100, 1)} cm` : ''}`
         : sel ? `Draw: replace outline of ${sel.name}` : 'Draw: select a part first';
     } else {
@@ -1528,7 +1554,7 @@ export class SketchPad {
     const doc = this.store.thing;
     const editing = this.editing();
     const sel = new Set(this.store.selectedIds);
-    const others = doc.parts.filter((p) => !editing || p.id !== editing.id);
+    const others = doc.parts.filter((p) => !p.hidden && (!editing || p.id !== editing.id)); // hidden parts: not drawn
     return {
       plain: others.filter((p) => !sel.has(p.id) || !editing),
       strong: editing ? others.filter((p) => sel.has(p.id)) : [],

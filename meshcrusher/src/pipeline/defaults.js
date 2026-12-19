@@ -2,6 +2,7 @@
 // half-filled / hand-written / generator-produced Thing into a complete, self-consistent one.
 // Pure JS (runs in node, workers and the browser). Never mutates its input.
 import { normalizeDeform } from '../teddy/deform.js';
+import { normalizeSpines } from '../deform/spine.js';
 
 export const THING_FORMAT = 'meshcrusher/1';
 
@@ -164,7 +165,7 @@ export function normalizeTransform(t) {
 
 export function normalizePart(part, id) {
   const p = part && typeof part === 'object' ? part : {};
-  return {
+  const out = {
     ...clonePlain(p),
     id,
     name: typeof p.name === 'string' && p.name ? p.name : id,
@@ -180,6 +181,13 @@ export function normalizePart(part, id) {
     // bend / twist / flare: only present when the part has one (see src/teddy/deform.js)
     ...(p.deform && typeof p.deform === 'object' ? { deform: normalizeDeform(p.deform) } : {}),
   };
+  // hidden (the outliner's eye: left out of the build): kept only when true, absent = visible
+  if (p.hidden === true) out.hidden = true; else delete out.hidden;
+  // fine detail (fused at the requested voxel size even when the group's grid was coarsened): only when true
+  if (p.detail === true) out.detail = true; else delete out.detail;
+  // its own fine-detail voxel (m; absent = the Thing's voxelSize): only with detail on
+  if (out.detail && Number.isFinite(p.detailVoxel) && p.detailVoxel > 0) out.detailVoxel = +p.detailVoxel; else delete out.detailVoxel;
+  return out;
 }
 
 export function normalizeAO(ao) {
@@ -327,6 +335,8 @@ export function normalizeThing(thing) {
     parts,
     dummies: normalizeDummies(t.dummies),
     touchups: normalizeTouchups(t.touchups),
+    // spine deformers (src/deform/spine.js): dead part / group targets dropped
+    spines: normalizeSpines(t.spines, parts),
   };
 }
 

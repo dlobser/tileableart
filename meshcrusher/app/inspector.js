@@ -16,11 +16,12 @@ import { el, guard, round, setStatus } from './util.js';
 import { DEFAULT_SETTINGS, DEFAULT_INFLATE } from '../src/pipeline/defaults.js';
 import { getAoDefaults } from './store.js';
 import { MIXED, nextCtlId, slider, textInput, colorInput, selectInput, checkInput, vecInput, section, hintRow, fmtLen } from './controls.js';
-import { explainPart, analyzeGroups, groupOf, fuseOf } from './blendInfo.js';
+import { explainPart, analyzeGroups, groupOf, fuseOf, builtVoxel } from './blendInfo.js';
 import { paintControl, paintKeys, presetBar, rulesEditor, normalizeDrivers, normalizeExamples, partOverrideEditor, overrideActive } from './paintPanel.js';
 import { CENTRE_PIVOT_TITLE } from './partsPanel.js';
 import { effectiveDeform, principalAngle, pivotToEnd, deformWarnings, DEFORM_RANGES, DEFORM_LIMITS } from './deformEdit.js';
 import { outlineCentre } from './pivot.js';
+import { spineSection } from './spinePanel.js';
 
 export { MIXED };
 
@@ -33,6 +34,21 @@ export const VERTEX_COLOR_MODES = [
   { value: 'none', label: 'None', desc: 'No vertex colours in the export.' },
 ];
 export const MAX_LODS = 4;
+
+/** The part's fine-detail voxel slider: disabled unless every selected part has fine detail on. */
+function detailVoxelCtl(ctl, detailOn) {
+  const refresh = ctl.refresh;
+  ctl.refresh = () => {
+    refresh();
+    const on = detailOn() === true;
+    for (const inp of ctl.el.querySelectorAll('input')) {
+      if (inp.type === 'checkbox') inp.disabled = !on;
+      else if (!on) inp.disabled = true;
+    }
+    ctl.el.classList.toggle('disabled', !on);
+  };
+  return ctl;
+}
 
 export class Inspector {
   constructor(container, store, hooks = {}) {
@@ -111,6 +127,8 @@ export class Inspector {
     const parts = this.store.selectedParts;
     const dummies = this.store.selectedDummies;
     c.append(this.groupList);
+    this._spineSig = this.store.spineId;
+    if (this.store.activeSpine) c.append(spineSection(this.store, add, { remove: this.hooks.removeSpine }));
 
     if (parts.length) this._buildParts(c, add, parts, dummies);
     else if (dummies.length) this._buildDummies(c, add, dummies);
@@ -170,9 +188,12 @@ export class Inspector {
       const ids = st.thing.parts.filter((p) => fuseOf(p, st.thing) === g).map((p) => p.id);
       st.updateParts(ids, `fuse group ${g}`, (p) => { p.merge = true; });
       setStatus(`'${g}' is now fused (merge on for ${ids.length} part${ids.length > 1 ? 's' : ''}) — visible in a Full build`, 'ok');
+    } else if (id === 'fineDetail') {
+      st.updatePart(partId, 'fine detail', (p) => { p.detail = true; });
+      setStatus(`Fine detail on for "${part.name}" — visible in a Full build (B)`, 'ok');
     } else if (id === 'raiseBlend') {
       const built = this.hooks.buildGroups ? (this.hooks.buildGroups() || []).find((x) => x && x.name === g) : null;
-      const voxel = built && Number.isFinite(built.voxelSize) ? built.voxelSize : s.voxelSize;
+      const voxel = builtVoxel(part, built, s);
       const v = round(voxel * 2, 4);
       st.updatePart(partId, 'blend', (p) => { p.blend = v; });
       setStatus(`Blend of "${part.name}" set to ${fmtLen(v)}`, 'ok');
@@ -201,6 +222,12 @@ export class Inspector {
     const blendCtls = [
       add(textInput('group', G((p) => p.group), S('group')((p, v) => { p.group = (v || 'main').trim() || 'main'; }), { list: this.groupList.id, title: 'A group keeps parts together in the list. Parts fuse across groups unless a group is isolated (tick isolate on the group in the Parts list); an isolated group becomes its own output mesh.' })),
       add(checkInput('merge', G((p) => p.merge !== false), S('merge')((p, v) => { p.merge = !!v; }), { title: 'A group is fused (smooth-union + re-mesh) if ANY of its parts has merge on' })),
+      add(checkInput('fine detail', G((p) => p.detail === true), S('detail')((p, v) => { if (v) p.detail = true; else { delete p.detail; delete p.detailVoxel; } }), { title: 'Keep small details of this part when it is fused into something big. A big fused group gets a coarser voxel than the one you set (the grid has a size cap, see Thing settings), which melts fingers, faces and knobs away. With fine detail on, the area around this part, including where it joins its neighbours, is fused at the voxel size you set in a finer nested grid, so the details and their blended joins survive. Costs build time and memory; does nothing when the voxel was not raised or the part is not fused. Full build only.' })),
+      add(detailVoxelCtl(slider('detail voxel', G((p) => (p.detailVoxel > 0 ? p.detailVoxel : null)), S('detailVoxel')((p, v) => { if (v > 0) p.detailVoxel = v; else delete p.detailVoxel; }), {
+        min: 0.001, max: 0.05, step: 0.0005, nullable: true, disp: LEN_MM, nullText: "Thing's voxel size",
+        nullLabel: "own fine-detail voxel size (unchecked = the Thing's voxel size)",
+        title: "Voxel size for this part's fine detail area (needs fine detail ticked). Smaller than the Thing's voxel size for extra-fine parts (works even when the group's voxel was not raised); larger for cheaper detail on a big raised group. At most 8 x finer than the group's voxel. Parts sharing one fine area use the smallest of their sizes. At or above the group's voxel it does nothing.",
+      }), G((p) => p.detail === true))),
       add(slider('blend', G((p) => p.blend), S('blend')((p, v) => { p.blend = v; }), {
         min: 0, max: 0.2, step: 0.001, nullable: true, disp: LEN_CM, nullText: 'Thing default',
         nullLabel: 'own fillet radius (unchecked = the Thing\'s default blend)',
@@ -464,7 +491,7 @@ export class Inspector {
       const gs = this.hooks.buildGroups ? this.hooks.buildGroups() : null;
       const v = this.store.thing.settings.voxelSize;
       const raised = (gs || []).filter((g) => g && g.merged && Number.isFinite(g.voxelSize) && g.voxelSize > v * 1.01);
-      voxelNote.textContent = raised.length ? `last build raised it for ${raised.map((g) => `'${g.name}' → ${fmtLen(g.voxelSize)}`).join(', ')} (too big for the grid)` : '';
+      voxelNote.textContent = raised.length ? `last build raised it for ${raised.map((g) => `'${g.name}' → ${fmtLen(g.voxelSize)}${Number.isFinite(g.detailVoxelSize) ? ` (fine detail parts ${fmtLen(g.detailVoxelSize)})` : ''}`).join(', ')} (too big for the grid)` : '';
     } });
     const thingCtls = [
       add(textInput('name', () => this.store.thing.name, (v) => this.store.update('name', (d) => { d.name = v || 'thing'; }))),
@@ -632,9 +659,14 @@ export class Inspector {
   }
 
   onSelect() { this.rebuild(); }
+  /** Spine selection changed: rebuild when another spine is shown, else just re-read the values. */
+  onSpine() {
+    if (this._spineSig !== this.store.spineId) this.rebuild();
+    else this.refresh();
+  }
   onDoc() {
     // the selection may have lost parts (undo / delete): rebuild if it no longer matches
-    if (this._selSig() !== this._sig) this.rebuild();
+    if (this._selSig() !== this._sig || this._spineSig !== this.store.spineId) this.rebuild();
     else this.refresh();
   }
 }

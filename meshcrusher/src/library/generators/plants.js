@@ -83,13 +83,14 @@ function ball(k, rng, c, r, o = {}) {
 
 /**
  * Leaf outline from the base at (0,0) to the tip at (L,0), widest at `widest` (0..1), width W.
- * shape: 'lance' | 'oval' | 'heart' | 'strap'.
+ * shape: 'lance' | 'oval' | 'heart' | 'strap' | 'ivy' (broad, round-shouldered heart).
  */
 function leafOutline(L, W, { widest = 0.4, shape = 'lance', tipSharp = true } = {}) {
   const h = W / 2;
   let top;
   if (shape === 'strap') top = [[L * 0.05, h * 0.8], [L * 0.4, h], [L * 0.8, h * 0.75]];
   else if (shape === 'heart') top = [[L * 0.02, h * 0.55], [L * 0.14, h * 0.98], [L * 0.45, h * 0.9], [L * 0.78, h * 0.45]];
+  else if (shape === 'ivy') top = [[L * 0.03, h * 0.72], [L * 0.2, h * 1.0], [L * 0.55, h * 0.92], [L * 0.84, h * 0.5]];
   else if (shape === 'oval') top = [[L * 0.08, h * 0.6], [L * widest, h], [L * 0.82, h * 0.6]];
   else top = [[L * 0.12, h * 0.55], [L * widest, h], [L * 0.75, h * 0.45]];
   const bottom = top.map(([x, y]) => [x, -y]);
@@ -201,11 +202,284 @@ function treeSkeleton(k, rng, o) {
 
 const barkParam = () => choice(Object.keys(BARK));
 
+// ---------------------------------------------------------------------------- bare tree styles
+
+/**
+ * growLimb with more knobs (the styled bare trees use it; growLimb above stays as it was for the
+ * classic / leafy trees). Extra spec fields:
+ *   sag      bend the limbs over and down, more at each level (weeping)
+ *   flip     chance a limb curls the "wrong" way (gnarled)
+ *   twist    +- degrees of twist per stem
+ *   wind     horizontal unit vector every fork is pushed toward (windAmt), with windShort
+ *            shortening the windward forks
+ *   stub     chance a side fork is a short broken stub instead of a branch
+ *   minY     lowest allowed y of a growth direction (liftDir)
+ */
+function growX(k, rng, parts, tips, seg, level, s) {
+  const upPerp = perpPart(Y, seg.d);
+  const side = perpAt(seg.d, rng.range(0, 360));
+  let bd = vnorm(vadd(vscale(upPerp, s.upCurl ?? 0.6), side));
+  if (s.sag) bd = vnorm(vadd(bd, vscale(perpPart([0, -1, 0], seg.d), s.sag * (level / s.levels) * 3)));
+  const curv = rng.range(0.55, 1.1) * s.curl * (rng.chance(s.flip ?? 0.2) ? -0.6 : 1);
+  const last = level >= s.levels;
+  const t1 = Math.max(s.minT, seg.t * s.taper);
+  const wob = (k.defaults.wobble ?? 0.012) * clamp(seg.t / 0.15, 0.15, 1);
+  const st = arcStem(k, { start: seg.p, dir: seg.d, bendDir: bd, len: seg.len, curv, t0: seg.t, t1: last ? Math.max(s.minT * 0.85, t1 * 0.8) : t1, wobble: wob, twist: s.twist ? rng.range(-s.twist, s.twist) : 0, name: level === 1 ? 'limb' : last ? 'twig' : 'branch', ext: seg.t * 0.45 });
+  parts.push(st.part);
+  if (last) { tips.push({ p: st.end, d: st.endDir, t: t1, len: seg.len }); return st; }
+  const nk = rng.chance(s.fork3 ?? 0.25) ? 3 : 2;
+  const roll = rng.range(0, 360);
+  for (let i = 0; i < nk; i++) {
+    const axisDir = perpAt(st.endDir, roll + (i * 360) / nk);
+    const ang = s.spread * rng.range(0.6, 1.15) * (nk === 2 ? 0.55 : 0.7);
+    let d = vnorm(vadd(vscale(st.endDir, Math.cos(ang * D2R)), vscale(axisDir, Math.sin(ang * D2R))));
+    if (s.wind) d = vnorm(vadd(d, vscale(s.wind, s.windAmt ?? 0.5)));
+    d = liftDir(d, s.minY ?? -0.2, s.upTend ?? 0.15);
+    const main = i === 0;
+    const t = Math.max(s.minT, t1 * (main ? rng.range(0.85, 0.95) : rng.range(0.68, 0.85)));
+    let len = seg.len * s.lenRatio * rng.range(0.82, 1.12) * (main ? 1.05 : 0.92);
+    if (s.wind && s.windShort) len *= lerp(1 - s.windShort, 1, (vdot(perpPart(d, Y), s.wind) + 1) / 2);
+    if (!main && s.stub && rng.chance(s.stub)) { parts.push(brokenStub(k, rng, st.end, d, t, len)); continue; }
+    growX(k, rng, parts, tips, { p: st.end, d, t, len }, level + 1, s);
+  }
+  return st;
+}
+
+/** A short, blunt, barely tapering stub: a branch that snapped off. */
+function brokenStub(k, rng, p, d, t, len) {
+  return arcStem(k, { start: p, dir: d, bendDir: perpAt(d, rng.range(0, 360)), len, curv: rng.range(0, 20), t0: t, t1: t * rng.range(0.72, 0.9), ext: t * 0.45, name: 'broken stub' }).part;
+}
+
+/**
+ * Trunk as a chain of bent tapered stems (so it can lean, sweep and kink, which the lathe trunk
+ * cannot). r0 / r1 = radius at the foot / top. kink rolls each segment's bend a random way.
+ * -> { parts, end, endDir, at(f) -> { p, d, r } }
+ */
+function bentTrunk(k, rng, { base, dir, len, r0, r1, segs = 2, curv = 0, bendDir = null, kink = 0, twist = 0, name = 'trunk' }) {
+  const parts = [], spans = [];
+  let p = base, d = vnorm(dir);
+  const bd0 = bendDir || horiz(rng.range(0, 360));
+  for (let i = 0; i < segs; i++) {
+    const f0 = i / segs, f1 = (i + 1) / segs;
+    const bd = kink ? vnorm(vadd(bd0, vscale(perpAt(d, rng.range(0, 360)), kink))) : bd0;
+    const c = (curv / segs) * (kink ? rng.range(0.4, 1.6) : 1);
+    const t0 = 2 * lerp(r0, r1, f0), t1 = 2 * lerp(r0, r1, f1);
+    const s = arcStem(k, { start: p, dir: d, bendDir: bd, len: len / segs, curv: c, t0, t1, ext: t1 * 0.35, twist: twist ? twist * rng.range(0.6, 1) : 0, name });
+    parts.push(s.part);
+    spans.push({ s, f0, f1 });
+    p = s.end; d = s.endDir;
+  }
+  const at = (f) => {
+    const sp = spans.find((x) => f <= x.f1 + 1e-9) || spans[spans.length - 1];
+    const q = sp.s.at(clamp((f - sp.f0) / (sp.f1 - sp.f0), 0, 1));
+    return { p: q.p, d: q.d, r: lerp(r0, r1, clamp(f, 0, 1)) };
+  };
+  return { parts, end: p, endDir: d, at };
+}
+
+/** Swollen foot (squat inflated disc) + optional buttress roots sloping into the ground. */
+function rootFlare(k, rng, R, f, roots = 0, base = [0, 0, 0]) {
+  const parts = [];
+  if (f > 0.05) {
+    const rb = R * (1.05 + 0.3 * f), th = R * (0.55 + 0.35 * f);
+    parts.push(k.pillow({ outline: OL.blob(rb, 5, 0.2, rng, 10), center: vadd(base, [0, th * 0.4, 0]), n: [0, 1, 0], thickness: th, blend: R * 0.6, name: 'root flare' }));
+  }
+  const az = azimuths(rng, roots, 25);
+  for (let i = 0; i < roots; i++) {
+    parts.push(arcStem(k, { start: vadd(base, [0, R * 0.8, 0]), dir: dirAE(az[i], -rng.range(28, 42)), bendDir: Y, len: R * rng.range(1.4, 2.0), curv: rng.range(15, 30), t0: R * rng.range(0.9, 1.1), t1: R * 0.55, name: 'root' }).part);
+  }
+  return parts;
+}
+
+const TREE_STYLES = ['classic', 'oak', 'poplar', 'weeping', 'windswept', 'snag', 'sapling', 'multitrunk'];
+
+// Per style: the seed's ranges for the shared params (a pinned param always wins), bark weights,
+// and voxel size per metre of height.
+const TREE_STYLE = {
+  classic: { height: [2.3, 3.2], limbs: [4, 5], levels: [3, 4], spread: [35, 55], curl: [18, 40], split: [0.38, 0.5], flare: [0.6, 1.2], bark: { grey: 3, brown: 2, dark: 1, silver: 1 }, vox: 0.0062 },
+  oak: { height: [2.2, 2.9], limbs: [4, 6], levels: [3, 4], spread: [45, 65], curl: [25, 45], split: [0.34, 0.42], flare: [0.9, 1.4], bark: { grey: 2, brown: 3, dark: 2 }, vox: 0.0068 },
+  poplar: { height: [2.9, 3.7], limbs: [4, 6], levels: [3, 3], spread: [25, 40], curl: [10, 25], split: [0.3, 0.42], flare: [0.3, 0.6], bark: { grey: 3, brown: 1, silver: 1 }, vox: 0.0045 },
+  weeping: { height: [2.4, 3.2], limbs: [4, 6], levels: [2, 4], spread: [30, 50], curl: [40, 60], split: [0.4, 0.52], flare: [0.6, 1.0], bark: { brown: 2, grey: 2, dark: 1 }, vox: 0.006 },
+  windswept: { height: [2.0, 2.8], limbs: [3, 5], levels: [3, 4], spread: [30, 50], curl: [12, 30], split: [0.5, 0.6], flare: [0.6, 1.1], bark: { grey: 3, brown: 2, silver: 1 }, vox: 0.0062 },
+  snag: { height: [1.9, 2.8], limbs: [3, 4], levels: [2, 3], spread: [45, 70], curl: [30, 55], split: [0.3, 0.6], flare: [0.9, 1.5], bark: { silver: 3, grey: 3, dark: 1 }, vox: 0.0062 },
+  sapling: { height: [1.6, 2.2], limbs: [3, 4], levels: [2, 3], spread: [25, 38], curl: [8, 22], split: [0.4, 0.58], flare: [0, 0.3], bark: { brown: 3, grey: 2, silver: 1 }, vox: 0.0042 },
+  multitrunk: { height: [2.4, 3.3], limbs: [3, 5], levels: [2, 3], spread: [30, 50], curl: [12, 30], split: [0.42, 0.55], flare: [0.6, 1.1], bark: { silver: 3, grey: 2, brown: 1 }, vox: 0.0055 },
+};
+
+const smallTilt = (rng, a = 0.06) => [rng.range(-a, a), 1, rng.range(-a, a)];
+
+// Each style: (k, rng, o) -> parts. o = { H, limbs, levels, spread, curl, splitF, flare, minT }
+const TREE_BUILD = {
+  classic(k, rng, o) {
+    return treeSkeleton(k, rng, { H: o.H, split: o.H * o.splitF, R: o.H * rng.range(0.07, 0.085), limbs: o.limbs, levels: o.levels, spread: o.spread, curl: o.curl, flare: o.flare, minT: o.minT, lenRatio: 0.72, leader: rng.chance(0.5) }).parts;
+  },
+
+  // short fat trunk, thick limbs leaving low and nearly level, then sweeping up: wider than tall
+  oak(k, rng, o) {
+    const { H, limbs, minT } = o;
+    const R = H * rng.range(0.09, 0.105);
+    const split = H * o.splitF;
+    const tr = bentTrunk(k, rng, { base: [0, -R * 0.3, 0], dir: smallTilt(rng, 0.08), len: split + R * 0.3, r0: R * 1.05, r1: R * 0.92, segs: 2, curv: rng.range(5, 15), kink: 0.6 });
+    const parts = [...tr.parts, ...rootFlare(k, rng, R, o.flare, rng.int(3, 5))];
+    const az = azimuths(rng, limbs, (360 / limbs) * 0.25);
+    const L1 = H * rng.range(0.25, 0.3);
+    const spec = { levels: o.levels, spread: o.spread, curl: o.curl, lenRatio: 0.7, taper: 0.68, minT, fork3: 0.2, upTend: 0.1, upCurl: 1.0, flip: 0.25, minY: -0.12 };
+    for (let i = 0; i < limbs; i++) {
+      const f = lerp(0.78, 1, limbs > 1 ? i / (limbs - 1) : 1) * rng.range(0.96, 1);
+      const q = tr.at(f);
+      const el = lerp(4, 34, f > 0.9 ? rng.range(0.3, 1) : rng.range(0, 0.4));
+      const start = vadd(q.p, vscale(horiz(az[i]), R * 0.3));
+      growX(k, rng, parts, [], { p: start, d: dirAE(az[i], el), t: 2 * R * rng.range(0.55, 0.68), len: L1 * rng.range(0.85, 1.15) * (f < 0.85 ? 1.1 : 1) }, 1, spec);
+    }
+    return parts;
+  },
+
+  // straight leader to the top, many short steep side branches in a narrow spindle
+  poplar(k, rng, o) {
+    const { H, minT } = o;
+    const R = H * rng.range(0.035, 0.045);
+    const tr = bentTrunk(k, rng, { base: [0, -R * 0.3, 0], dir: smallTilt(rng, 0.03), len: H * 0.97, r0: R, r1: Math.max(minT * 0.5, R * 0.22), segs: 3, curv: rng.range(0, 8), kink: 0.2, name: 'trunk' });
+    const parts = [...tr.parts, ...rootFlare(k, rng, R, o.flare, 0)];
+    const nb = o.limbs * 3 + rng.int(0, 2);
+    const f0 = clamp(lerp(0.12, 0.3, (o.splitF - 0.3) / 0.3), 0.08, 0.4);
+    const spec = { levels: Math.max(1, o.levels - 1), spread: o.spread * 0.6, curl: o.curl * 0.5, lenRatio: 0.62, taper: 0.7, minT, fork3: 0.15, upTend: 0.5, upCurl: 1.2, minY: 0.3 };
+    const az0 = rng.range(0, 360);
+    for (let i = 0; i < nb; i++) {
+      const f = lerp(f0, 0.93, (i + rng.range(0.2, 0.8)) / nb);
+      const q = tr.at(f);
+      const env = Math.sin(Math.PI * clamp(((f - f0) / (1 - f0)) * 0.9 + 0.08, 0, 1));
+      const len = H * 0.17 * (0.3 + env) * rng.range(0.8, 1.15);
+      const t = Math.max(minT, Math.min(q.r * 2 * 0.55, len * 0.22));
+      growX(k, rng, parts, [], { p: q.p, d: dirAE(az0 + i * 137.5 + rng.range(-15, 15), rng.range(52, 75)), t, len }, 1, spec);
+    }
+    return parts;
+  },
+
+  // limbs arch up and over, long thin whips hang from them almost to the ground
+  weeping(k, rng, o) {
+    const { H, limbs, minT } = o;
+    const R = H * rng.range(0.06, 0.075);
+    const split = H * o.splitF;
+    const tr = bentTrunk(k, rng, { base: [0, -R * 0.3, 0], dir: smallTilt(rng, 0.08), len: split + R * 0.3, r0: R, r1: R * 0.85, segs: 2, curv: rng.range(8, 20), kink: 0.5 });
+    const parts = [...tr.parts, ...rootFlare(k, rng, R, o.flare, rng.int(2, 4))];
+    const az = azimuths(rng, limbs, (360 / limbs) * 0.2);
+    const whips = o.levels + 1;
+    for (let i = 0; i < limbs; i++) {
+      const q = tr.at(rng.range(0.85, 1));
+      const a1 = arcStem(k, { start: q.p, dir: dirAE(az[i], rng.range(45, 68)), bendDir: [0, -1, 0], len: H * rng.range(0.26, 0.34), curv: o.curl * rng.range(1.2, 1.7), t0: R * rng.range(1.0, 1.2), t1: R * 0.6, name: 'limb' });
+      const a2 = arcStem(k, { start: a1.end, dir: a1.endDir, bendDir: [0, -1, 0], len: H * rng.range(0.14, 0.2), curv: rng.range(30, 55), t0: R * 0.6, t1: Math.max(minT, R * 0.35), name: 'branch' });
+      parts.push(a1.part, a2.part);
+      const srcs = [];
+      for (let j = 0; j < whips; j++) srcs.push(j % 2 ? a2.at(rng.range(0.1, 0.95)) : a1.at(rng.range(0.5, 1)));
+      srcs.push({ p: a2.end, d: a2.endDir });
+      for (const sp of srcs) {
+        const out = horiz(az[i] + rng.range(-45, 45));
+        const d = vnorm(vadd(vscale(out, rng.range(0.35, 0.7)), [0, -1, 0]));
+        const len = Math.max(H * 0.1, (sp.p[1] - H * rng.range(0.03, 0.15)) * rng.range(0.95, 1.12));
+        parts.push(arcStem(k, { start: sp.p, dir: d, bendDir: out, len, curv: -rng.range(8, 25), t0: Math.max(minT * 1.4, R * 0.3), t1: minT * 1.05, name: 'whip' }).part);
+      }
+    }
+    return parts;
+  },
+
+  // leaning, bent trunk; every branch pushed downwind, the windward side cut short
+  windswept(k, rng, o) {
+    const { H, limbs, minT } = o;
+    const waz = rng.range(0, 360);
+    const wind = horiz(waz);
+    const R = H * rng.range(0.065, 0.08);
+    const tr = bentTrunk(k, rng, { base: [0, -R * 0.3, 0], dir: dirAE(waz, rng.range(72, 82)), len: H * rng.range(0.55, 0.7), r0: R * 1.1, r1: R * 0.6, segs: 2, curv: rng.range(15, 28), bendDir: wind, kink: 0.1 });
+    const parts = [...tr.parts, ...rootFlare(k, rng, R, o.flare, rng.int(2, 3))];
+    const spec = { levels: o.levels, spread: o.spread * 0.8, curl: o.curl * 0.6, lenRatio: 0.7, taper: 0.7, minT, fork3: 0.2, upTend: 0, upCurl: 0.25, wind, windAmt: 0.3, windShort: 0.55, minY: -0.25 };
+    // the leader carries on downwind, nearly level
+    growX(k, rng, parts, [], { p: tr.end, d: liftDir(vnorm(vadd(tr.endDir, vscale(wind, 1.2))), -0.1), t: R * 1.1, len: H * rng.range(0.3, 0.38) }, 1, spec);
+    for (let i = 0; i < limbs + 1; i++) {
+      const q = tr.at(rng.range(0.45, 0.97));
+      const az = rng.range(0, 360);
+      const d = liftDir(vnorm(vadd(dirAE(az, rng.range(8, 35)), vscale(wind, 0.7))), -0.15);
+      const lee = (vdot(horiz(az), wind) + 1) / 2;
+      growX(k, rng, parts, [], { p: q.p, d, t: q.r * 2 * rng.range(0.45, 0.6), len: H * 0.24 * lerp(0.35, 1, lee) * rng.range(0.85, 1.1) }, Math.max(1, o.levels - 2), spec);
+    }
+    return parts;
+  },
+
+  // fat twisted dead trunk, snapped-off top, few crooked limbs with broken stubs
+  snag(k, rng, o) {
+    const { H, limbs, minT } = o;
+    const R = H * rng.range(0.075, 0.09);
+    const tr = bentTrunk(k, rng, { base: [0, -R * 0.3, 0], dir: smallTilt(rng, 0.12), len: H * rng.range(0.62, 0.8), r0: R, r1: R * 0.75, segs: 3, curv: rng.range(20, 40), kink: 1, twist: rng.range(60, 140) * (rng.chance(0.5) ? 1 : -1) });
+    const parts = [...tr.parts, ...rootFlare(k, rng, R, o.flare, rng.int(3, 5))];
+    // snapped-off top: a ring of jagged splinters standing round the rim of the break
+    const ns = rng.int(3, 4);
+    const roll = rng.range(0, 360);
+    const rTop = R * 0.75;
+    for (let i = 0; i < ns; i++) {
+      const out = perpAt(tr.endDir, roll + (i * 360) / ns + rng.range(-25, 25));
+      const d = vnorm(vadd(tr.endDir, vscale(out, rng.range(0.05, 0.3))));
+      const p0 = vadd(vsub(tr.end, vscale(tr.endDir, R * 0.5)), vscale(out, rTop * rng.range(0.45, 0.6)));
+      parts.push(arcStem(k, { start: p0, dir: d, bendDir: out, len: R * rng.range(0.7, 1.9), curv: rng.range(0, 15), t0: R * rng.range(0.45, 0.6), t1: Math.max(minT * 0.6, R * 0.1), name: 'splinter' }).part);
+    }
+    const spec = { levels: o.levels, spread: o.spread, curl: o.curl, lenRatio: 0.6, taper: 0.6, minT, fork3: 0.15, upTend: 0.1, upCurl: 0.3, flip: 0.45, stub: 0.45, twist: 40 };
+    const az = azimuths(rng, limbs, 40);
+    for (let i = 0; i < limbs; i++) {
+      const q = tr.at(rng.range(0.35, 0.9));
+      growX(k, rng, parts, [], { p: q.p, d: dirAE(az[i], rng.range(5, 45)), t: q.r * 2 * rng.range(0.42, 0.58), len: H * rng.range(0.24, 0.36) }, 1, spec);
+    }
+    for (let i = 0, n = rng.int(2, 4); i < n; i++) {
+      const q = tr.at(rng.range(0.2, 0.85));
+      parts.push(brokenStub(k, rng, q.p, dirAE(rng.range(0, 360), rng.range(-10, 30)), q.r * 2 * rng.range(0.28, 0.42), q.r + H * rng.range(0.04, 0.1)));
+    }
+    return parts;
+  },
+
+  // thin young tree: a whip of a trunk forking into two or three upright leaders
+  sapling(k, rng, o) {
+    const { H, minT } = o;
+    const R = Math.max(minT * 0.75, H * rng.range(0.016, 0.02));
+    const split = H * o.splitF;
+    const tr = bentTrunk(k, rng, { base: [0, -R * 0.3, 0], dir: smallTilt(rng, 0.06), len: split + R * 0.3, r0: R, r1: R * 0.8, segs: 2, curv: rng.range(5, 15), kink: 0.3 });
+    const parts = [...tr.parts, ...rootFlare(k, rng, R, o.flare, 0)];
+    const n = Math.max(2, o.limbs - 1);
+    const az = azimuths(rng, n, 25);
+    const spec = { levels: o.levels, spread: o.spread, curl: o.curl, lenRatio: 0.72, taper: 0.8, minT, fork3: 0.1, upTend: 0.35, upCurl: 0.8 };
+    for (let i = 0; i < n; i++) {
+      growX(k, rng, parts, [], { p: tr.end, d: dirAE(az[i], rng.range(60, 78)), t: R * 2 * 0.8, len: (H - split) * rng.range(0.42, 0.55) }, 1, spec);
+    }
+    for (let i = 0, m = rng.int(1, 3); i < m; i++) {
+      const q = tr.at(rng.range(0.35, 0.9));
+      parts.push(arcStem(k, { start: q.p, dir: dirAE(rng.range(0, 360), rng.range(30, 50)), bendDir: Y, len: H * rng.range(0.08, 0.15), curv: rng.range(10, 30), t0: minT * 1.1, t1: minT * 0.85, name: 'side twig' }).part);
+    }
+    return parts;
+  },
+
+  // two to four leaning stems from one root, each with its own small crown
+  multitrunk(k, rng, o) {
+    const { H, minT } = o;
+    const n = clamp(o.limbs - 1, 2, 4);
+    const R = H * rng.range(0.035, 0.045);
+    const parts = rootFlare(k, rng, R * 1.5, o.flare, 0);
+    const az0 = rng.range(0, 360);
+    const spec = { levels: o.levels, spread: o.spread, curl: o.curl, lenRatio: 0.72, taper: 0.72, minT, fork3: 0.25, upTend: 0.2 };
+    for (let i = 0; i < n; i++) {
+      const az = az0 + (i * 360) / n + rng.range(-25, 25);
+      const start = vadd(vscale(horiz(az), R * 0.6), [0, -R * 0.3, 0]);
+      const tr = bentTrunk(k, rng, { base: start, dir: dirAE(az, 90 - rng.range(6, 18)), len: H * o.splitF * rng.range(0.9, 1.25), r0: R * rng.range(0.85, 1.1), r1: R * 0.75, segs: 2, curv: rng.range(5, 20), bendDir: horiz(az), kink: 0.3 });
+      parts.push(...tr.parts);
+      for (let j = 0, m = rng.int(2, 3); j < m; j++) {
+        const q = tr.at(rng.range(0.8, 1));
+        growX(k, rng, parts, [], { p: q.p, d: dirAE(az + rng.range(-80, 80), rng.range(40, 68)), t: R * 2 * rng.range(0.5, 0.65), len: H * (1 - o.splitF) * rng.range(0.3, 0.42) }, 1, spec);
+      }
+    }
+    return parts;
+  },
+};
+
 export const bare_tree = defineGenerator({
   id: 'bare_tree', name: 'Bare tree', category: 'plants',
-  description: 'Leafless tree: flared trunk splitting into curved limbs that fork into antler-like twigs.',
+  description: 'Leafless tree in one of several growth habits: classic antler fork, spreading oak, narrow poplar, weeping, wind-swept, dead snag, sapling or multi-trunk clump.',
   params: {
-    height: num(2, 5),
+    style: choice(TREE_STYLES),
+    height: num(1.5, 5),
     limbs: int(3, 6),
     levels: int(2, 4),
     spread: num(25, 70, 1),
@@ -215,20 +489,25 @@ export const bare_tree = defineGenerator({
     bark: barkParam(),
   },
   build(P, rng, k0) {
-    const H = P.num('height', 2.3, 3.2);
-    const limbs = P.int('limbs', 4, 5);
-    const levels = P.int('levels', 3, 4);
-    const spread = P.num('spread', 35, 55);
-    const curl = P.num('curl', 18, 40);
-    const splitF = P.num('split', 0.38, 0.5);
-    const flare = P.num('flare', 0.6, 1.2);
-    const bark = P.pick('bark', { grey: 3, brown: 2, dark: 1, silver: 1 });
+    const style = P.pick('style');
+    const S = TREE_STYLE[style];
+    const H = P.num('height', ...S.height);
+    const limbs = P.int('limbs', ...S.limbs);
+    const levels = P.int('levels', ...S.levels);
+    const spread = P.num('spread', ...S.spread);
+    const curl = P.num('curl', ...S.curl);
+    const splitF = P.num('split', ...S.split);
+    const flare = P.num('flare', ...S.flare);
+    const bark = P.pick('bark', S.bark);
     const col = pick3(rng, BARK[bark]);
     const k = k0.with({ group: 'tree', color: col, color2: shade(col, -0.12) });
-    const voxel = clamp(H * 0.0062, 0.012, 0.03);
-    const R = H * rng.range(0.07, 0.085);
-    const { parts } = treeSkeleton(k, rng, { H, split: H * splitF, R, limbs, levels, spread, curl, flare, minT: voxel * 2.6, lenRatio: 0.72, leader: rng.chance(0.5) });
-    return thing('bare_tree', parts, { voxelSize: voxel, blend: voxel * 2.4 }, { center: true });
+    const voxel = clamp(H * S.vox, 0.007, 0.03);
+    const parts = TREE_BUILD[style](k, rng, { H, limbs, levels, spread, curl, splitF, flare, minT: voxel * 2.6 });
+    const t = thing('bare_tree', parts, { voxelSize: voxel, blend: voxel * 2.4 }, { center: true });
+    // a wide crown can raise the voxel (grid cap): keep the crotch fillets at >= 2 voxels
+    t.settings.blend = Math.max(t.settings.blend, t.settings.voxelSize * 2);
+    t.meta = { style };
+    return t;
   },
 });
 
@@ -378,7 +657,7 @@ function waveChord(curl) {
  * the rotation is about X.
  */
 function vineSegment(k0, rng, o) {
-  const { len, curl, t, berries, berryR, berryColor, leaves, tendrils, leafColor, stemColor } = o;
+  const { len, curl, t, berries, berryR, berryColor, leafiness, tendrils, leafColor, stemColor, bunch } = o;
   const S = len / Math.max(0.2, waveChord(curl));
   const roll = rng.range(0, 360);
   const w = [0, Math.cos(roll * D2R), Math.sin(roll * D2R)];
@@ -397,22 +676,68 @@ function vineSegment(k0, rng, o) {
     p = st.end; d = st.endDir;
   }
   const at = (f) => { for (const s of arcs) if (f <= s.to + 1e-9) return s.a.at((f - s.from) / (s.to - s.from)); return arcs[arcs.length - 1].a.at(1); };
-  // berry bunches hang from points along the stem (never right at the joints)
+  const dense = leafiness >= 0.35;
+  // berry bunches hang from points along the stem (never right at the joints); on a leafy vine
+  // they hang lower, below the leaf layer, so they still peek out
+  const bunchF = [];
   for (let i = 0; i < berries; i++) {
     const f = lerp(0.1, 0.9, berries > 1 ? (i + rng.range(0.2, 0.8)) / berries : 0.5);
     const q = at(clamp(f, 0.08, 0.92));
-    parts.push(...berryBunch(kr, kb, rng, q.p, { n: rng.int(2, 6), r: berryR * rng.range(0.85, 1.1), color: berryColor, hang: rng.range(0.02, 0.07) }));
+    bunchF.push(clamp(f, 0.08, 0.92));
+    parts.push(...berryBunch(kr, kb, rng, q.p, { n: bunch ?? rng.int(3, 5), r: berryR * rng.range(0.85, 1.1), color: berryColor, hang: dense ? rng.range(0.06, 0.09) : rng.range(0.02, 0.07) }));
   }
-  if (leaves) {
-    const nl = rng.int(2, 4);
+  // leaves. Sparse (leafiness < 0.35): about 34 per metre, each held out on its own stalk.
+  // Leafy: broad ivy leaves in rings round the stem, shingled. The inner layer hugs it: centre
+  // beside the stem, face tangent to it, pointing on along the vine, so every side is covered;
+  // a looser outer layer (upper half) sticks out for the silhouette; a leaf caps each end.
+  // Leaves under a berry bunch are left out so the berries show.
+  const leafL = () => len * rng.range(0.15, 0.2);
+  const ivy = (o2) => { const c = varyColor(leafColor, rng, 0.07); parts.push(leaf(kl, { W: o2.L * rng.range(0.9, 1.05), thick: Math.max(0.003, o2.L * 0.05), shape: 'ivy', color: c, color2: shade(c, -0.15), name: 'vine leaf', ...o2 })); };
+  if (dense) {
+    const spacing = len * 0.175 * 0.55 / Math.sqrt(leafiness);
+    const rings = Math.max(2, Math.round(S / spacing));
+    const m = 3;
+    for (let r = 0; r < rings; r++) {
+      const f = clamp((r + rng.range(0.35, 0.65)) / rings, 0.03, 0.97);
+      const q = at(f);
+      const up = perpPart(Y, q.d);
+      const roll0 = (r % 2 ? 60 : 0) + rng.range(-20, 20);
+      for (let j = 0; j < m; j++) {
+        const side = perpAt(q.d, roll0 + (j * 360) / m + rng.range(-15, 15));
+        if (vdot(side, Y) < -0.75 && bunchF.some((fb) => Math.abs(fb - f) < 0.045)) continue;
+        const L = leafL();
+        const out = rng.range(8, 22) * D2R;
+        const dir = vnorm(vadd(vscale(q.d, Math.cos(out)), vscale(side, Math.sin(out))));
+        ivy({ base: vadd(vsub(q.p, vscale(q.d, L * 0.42)), vscale(side, t * 0.55)), dir, normal: side, L, bend: rng.range(-12, 8), twist: rng.range(-15, 15) });
+      }
+      // outer layer: one leaf per ring, on the upper half, standing out from the stem
+      if (rng.chance(clamp(leafiness, 0, 1))) {
+        const side = perpPart(vadd(up, vscale(perpAt(q.d, rng.range(0, 360)), rng.range(0.6, 1.4))), q.d);
+        const L = leafL() * 1.1;
+        const a2 = rng.range(40, 70) * D2R;
+        const dir = vnorm(vadd(vscale(q.d, Math.cos(a2) * (rng.chance(0.75) ? 1 : -1)), vscale(side, Math.sin(a2))));
+        ivy({ base: vadd(q.p, vscale(side, t * 0.4)), dir, normal: vnorm(vadd(up, vscale(side, 0.4))), L, bend: rng.range(-30, 5), twist: rng.range(-25, 25) });
+      }
+    }
+    // end caps: the stem's two ends disappear into a leaf
+    for (const [f, sg] of [[0, -1], [1, 1]]) {
+      const q = at(f);
+      const up = perpPart(Y, q.d);
+      for (const nrm of [up, perpAt(q.d, rng.range(60, 120))]) {
+        const L = leafL();
+        ivy({ base: vsub(q.p, vscale(q.d, sg * L * 0.3)), dir: vnorm(vadd(vscale(q.d, sg), vscale(nrm, 0.15))), normal: nrm, L, bend: rng.range(-15, 5), twist: rng.range(-20, 20) });
+      }
+    }
+  } else {
+    const nl = leafiness > 0.005 ? Math.max(1, Math.round(leafiness * 34 * len)) : 0;
     for (let i = 0; i < nl; i++) {
-      const q = at(clamp((i + rng.range(0.2, 0.8)) / nl, 0.06, 0.94));
+      const q = at(clamp((i + rng.range(0.15, 0.85)) / nl, 0.04, 0.96));
+      const c = varyColor(leafColor, rng, 0.07);
       const side = perpAt(q.d, rng.range(0, 360));
       const pd = liftDir(vnorm(vadd(side, [0, 0.4, 0])), -0.3);
       const pe = vadd(q.p, vscale(pd, len * 0.06));
       parts.push(kr.rod({ from: q.p, to: pe, t: t * 0.35, t2: t * 0.25, color: shade(leafColor, -0.1), name: 'leaf stalk' }));
       const L = len * rng.range(0.16, 0.24);
-      const c = varyColor(leafColor, rng, 0.06);
       parts.push(leaf(kl, { base: pe, dir: liftDir(vnorm(vadd(pd, [rng.range(-0.3, 0.3), -0.2, rng.range(-0.3, 0.3)])), -0.6), normal: [0, 1, 0], L, W: L * rng.range(0.7, 0.95), thick: Math.max(0.003, L * 0.05), bend: rng.range(-35, 20), twist: rng.range(-25, 25), shape: 'heart', color: c, color2: shade(c, -0.15), name: 'vine leaf' }));
     }
   }
@@ -439,7 +764,8 @@ export const vine_segment = defineGenerator({
     berries: int(0, 8),
     berry_size: num(0.006, 0.03, 0.001),
     berry_color: berryParam(),
-    leaves: yesno(),
+    bunch: int(1, 12),
+    leafiness: num(0, 1),
     tendrils: yesno(),
     leaf_color: leafParam(),
   },
@@ -452,7 +778,9 @@ export const vine_segment = defineGenerator({
     const berries = P.int('berries', 2, 5);
     const berryR = P.num('berry_size', 0.012, 0.019);
     const bcName = P.pick('berry_color', { red: 3, purple: 2, blue: 2, black: 1.5, orange: 1, white: 0.5, green: 0.5 });
-    const leaves = P.yes('leaves', 0.8);
+    const bunchSet = Number.isFinite(Number(P.raw('bunch'))) && P.raw('bunch') !== null && P.raw('bunch') !== '';
+    const bunch = P.int('bunch', 3, 5);
+    const leafiness = P.num('leafiness', 0.75, 0.95);
     const tendrils = P.yes('tendrils', 0.6);
     const lcName = P.pick('leaf_color', { green: 4, dark: 2, olive: 1, autumn: 1 });
     const berryColor = pick3(rng, BERRY[bcName], 0.03);
@@ -463,7 +791,7 @@ export const vine_segment = defineGenerator({
     let pos = [0, 0, 0], yaw = 0;
     for (let i = 0; i < segs; i++) {
       const sr = rng.fork('segment' + i);
-      const seg = vineSegment(k0, sr, { len, curl: curl * sr.range(0.8, 1.2), t, berries, berryR, berryColor, leaves, tendrils, leafColor, stemColor });
+      const seg = vineSegment(k0, sr, { len, curl: curl * sr.range(0.8, 1.2), t, berries, berryR, berryColor, leafiness, tendrils, leafColor, stemColor, bunch: bunchSet ? bunch : null });
       const heading = rotY([1, 0, 0], yaw);
       parts.push(...placeParts(seg, { position: pos, rotation: [0, yaw, 0] }));
       const end = vadd(pos, vscale(heading, len));
@@ -493,9 +821,12 @@ export const berry_cluster = defineGenerator({
   },
   build(P, rng, k0) {
     const kind = P.pick('kind', { grapes: 3, currants: 2, cherries: 1.5 });
-    const count = P.int('count', kind === 'grapes' ? 22 : kind === 'currants' ? 8 : 2, kind === 'grapes' ? 40 : kind === 'currants' ? 14 : 4);
+    // a small bunch by default (3-5 berries); count goes up to a full grape bunch
+    const count = P.int('count', 3, 5);
     const r = P.num('berry_size', kind === 'grapes' ? 0.009 : kind === 'currants' ? 0.006 : 0.011, kind === 'grapes' ? 0.013 : kind === 'currants' ? 0.008 : 0.015);
-    const Lb = P.num('length', kind === 'grapes' ? 0.14 : 0.08, kind === 'grapes' ? 0.24 : 0.14);
+    let Lb = P.num('length', kind === 'grapes' ? 0.14 : 0.08, kind === 'grapes' ? 0.24 : 0.14);
+    // unless pinned, the stem shrinks with the berry count so a few berries do not hang off a long bare rachis
+    if (P.raw('length') == null || P.raw('length') === '') Lb *= kind === 'grapes' ? clamp(Math.sqrt(count / 25), 0.3, 1) : kind === 'currants' ? clamp(count / 10, 0.45, 1) : 1;
     const cName = P.pick('color', kind === 'grapes' ? { purple: 3, green: 2, black: 1, red: 1 } : kind === 'currants' ? { red: 3, black: 2, white: 1 } : { red: 4, black: 1 });
     const hasLeaf = P.yes('leaf', 0.6);
     const bc = pick3(rng, BERRY[cName], 0.03);
@@ -508,7 +839,7 @@ export const berry_cluster = defineGenerator({
     const top = [0, Lb + 0.08, 0];
     const tS = Math.max(0.005, r * 0.55);
     // woody stem up top, hooked
-    const peduncle = arcStem(ks, { start: top, dir: [rng.range(-0.3, 0.3), 1, rng.range(-0.3, 0.3)], bendDir: horiz(rng.range(0, 360)), len: rng.range(0.04, 0.07), curv: rng.range(20, 60), t0: tS * 1.2, t1: tS, name: 'stem' });
+    const peduncle = arcStem(ks, { start: top, dir: [rng.range(-0.3, 0.3), 1, rng.range(-0.3, 0.3)], bendDir: horiz(rng.range(0, 360)), len: rng.range(0.04, 0.07) * clamp(Lb / 0.12, 0.5, 1), curv: rng.range(20, 60), t0: tS * 1.2, t1: tS, name: 'stem' });
     parts.push(peduncle.part);
     const ball3 = (c, rr) => { const col = varyColor(bc, rng, 0.05); parts.push(ball(kb, rng, c, rr, { outline: OL.circle(rr, 12), color: col, color2: shade(col, 0.2), name: 'berry' })); };
     if (kind === 'cherries') {
@@ -1016,6 +1347,167 @@ export const cactus = defineGenerator({
       }
     }
     return thing('cactus', parts, { voxelSize: voxel, blend: voxel * (kind === 'paddle' ? 2 : 1.1) }, { center: true });
+  },
+});
+
+// ============================================================================ fractal cactus (nopal)
+
+/**
+ * Prickly-pear pad outline, base at (0,0), tip at (0,L): an obovate oval W wide, pinched to
+ * `narrow` x the width toward the base where it joins its parent.
+ */
+function padOutline(W, L, narrow = 0.5, n = 14) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const y = (L / 2) * (1 + Math.cos(a));
+    const s = 1 - (1 - narrow) * Math.pow(clamp(1 - y / (L * 0.58), 0, 1), 1.5);
+    pts.push([(W / 2) * Math.sin(a) * s, y]);
+  }
+  return OL.polygon(pts, true);
+}
+
+const NOPAL = { green: '#5d8a38', blue: '#5f8670', yellow: '#86973c', purple: '#6f6a52' };
+const MAX_LOBES = 150;
+
+export const fractal_cactus = defineGenerator({
+  id: 'fractal_cactus', name: 'Fractal cactus (nopal)', category: 'plants',
+  description: 'Prickly-pear / nopal: a low wide base pad whose rim sprouts fat paddles, each sprouting smaller paddles, down to tiny nubs, all fused into one skin.',
+  params: {
+    levels: int(1, 6, 4),
+    lobes: int(1, 6),
+    ratio: num(0.4, 0.8),
+    regularity: num(0, 1),
+    flatness: num(0.2, 0.8),
+    base_width: num(0.2, 1.2),
+    fruit: yesno('no'),
+    color: choice(Object.keys(NOPAL), 'green'),
+  },
+  build(P, rng, k0) {
+    const levels = P.int('levels');
+    const lobesSet = P.raw('lobes') != null && Number.isFinite(Number(P.raw('lobes')));
+    const lobes = P.int('lobes', 2, 3);
+    const ratio = P.num('ratio', 0.55, 0.64);
+    const reg = P.num('regularity', 0.35, 0.65);
+    const flat = P.num('flatness', 0.44, 0.54);
+    const Wb = P.num('base_width', 0.42, 0.6);
+    const fruit = P.yes('fruit', 0);
+    const ck = P.pick('color');
+    const col = varyColor(NOPAL[ck], rng, 0.04);
+    const young = mixColor(col, '#b4c45a', 0.35); // new pads come out lighter
+    const k = k0.with({ group: 'nopal', color: col, color2: shade(col, -0.14), wobble: Math.min(k0.defaults.wobble ?? 0.012, 0.006) });
+    const irr = 1 - reg;
+    const parts = [];
+    const lobesOut = []; // { level, L, W, th, base, d, w }
+    const padParts = new Set();
+    // base: a low canoe of a pad on its edge, leaning back a little, long axis horizontal
+    const yaw = rng.range(0, 360);
+    const bl = vnorm(horiz(yaw)); // long axis
+    const bn0 = horiz(yaw + 90);
+    const lean = rng.range(10, 25) * D2R;
+    const bn = vnorm(vadd(vscale(bn0, Math.cos(lean)), [0, Math.sin(lean), 0])); // pad normal, tipped up
+    const bup = vcross(bn, bl); // in-plane "up"
+    const sgnUp = bup[1] < 0 ? -1 : 1;
+    const bu = vscale(bup, sgnUp);
+    const Hb = Wb * rng.range(0.38, 0.48);
+    const thB = Hb * flat * 1.9;
+    // outline in (bl, bu): flat-ish bottom, ends swept up like a canoe, gently dished top
+    const bpts = [];
+    const nb = 16;
+    for (let i = 0; i < nb; i++) {
+      const a = (i / nb) * Math.PI * 2;
+      const x = Math.cos(a), yv = Math.sin(a);
+      const y = yv >= 0 ? yv * (1 - 0.18 * (1 - x * x)) : yv * 0.85;
+      bpts.push([(Wb / 2) * x, (Hb / 2) * y + (Hb * 0.22) * x * x]);
+    }
+    const bc = [0, Hb * 0.45, 0];
+    parts.push(k.pillow({ outline: OL.polygon(bpts, true), center: bc, u: bl, v: bu, thickness: thB, color: varyColor(col, rng, 0.03), name: 'base pad' }));
+    lobesOut.push({ level: 0, L: Wb, W: Hb, th: thB });
+    // rim emitters for the base: along its top edge
+    const baseRim = (x) => {
+      const xx = x / (Wb / 2);
+      const top = (Hb / 2) * (1 - 0.18 * (1 - xx * xx)) * Math.sqrt(Math.max(0, 1 - xx * xx)) + Hb * 0.22 * xx * xx;
+      return vadd(bc, vadd(vscale(bl, x), vscale(bu, top)));
+    };
+    const queue = [];
+    const nBase = levels <= 1 ? 0 : lobesSet ? lobes : rng.int(3, 5);
+    for (let i = 0; i < nBase; i++) {
+      const fx = nBase > 1 ? lerp(-0.62, 0.62, i / (nBase - 1)) + rng.range(-0.08, 0.08) * irr : 0;
+      const rim = baseRim(fx * (Wb / 2));
+      // lean outward along the canoe, and front / back off its plane
+      let d = vnorm(vadd(vadd(Y, vscale(bl, fx * rng.range(0.9, 1.4))), vscale(bn, (i % 2 ? 1 : -1) * rng.range(0.15, 0.45))));
+      const s = (1 - 0.35 * Math.abs(fx)) * rng.range(1 - 0.3 * irr, 1 + 0.15 * irr);
+      queue.push({ rim, d, wRef: bl, L: Wb * ratio * 1.25 * s, level: 1, main: i === Math.floor(nBase / 2) });
+    }
+    // breadth first, so the part cap trims the deepest level evenly
+    while (queue.length && lobesOut.length < MAX_LOBES) {
+      const c = queue.shift();
+      const { level } = c;
+      const last = level >= levels - 1;
+      const aspect = lerp(0.56, 0.78, clamp(level / 4, 0, 1)) * rng.range(1 - 0.12 * irr, 1 + 0.12 * irr);
+      const L = c.L, W = L * aspect;
+      const th = W * flat * lerp(1, 1.25, clamp(level / 4, 0, 1)); // the small ones are plumper
+      // roll the pad about its own axis so neighbours are not coplanar
+      const w0 = perpPart(c.wRef, c.d);
+      const roll = rng.range(25, 80) * (rng.chance(0.5) ? 1 : -1) * lerp(0.6, 1, irr);
+      const w = vnorm(vadd(vscale(w0, Math.cos(roll * D2R)), vscale(vcross(c.d, w0), Math.sin(roll * D2R))));
+      const ov = lerp(0.26, 0.34, clamp(level / 4, 0, 1));
+      const base = vsub(c.rim, vscale(c.d, L * ov));
+      const tint = mixColor(col, young, clamp(level / Math.max(1, levels - 1), 0, 1));
+      // small lobes get a smaller fillet so the blend does not melt them into their parent
+      parts.push(k.pillow({ outline: padOutline(W, L, 0.5), center: base, u: w, v: c.d, thickness: th, blend: th < Wb * 0.1 ? th * 0.45 : null, color: varyColor(tint, rng, 0.03), color2: shade(tint, -0.14), name: level >= 3 ? 'nub' : 'pad' }));
+      padParts.add(parts[parts.length - 1]);
+      lobesOut.push({ level, L, W, th, base, d: c.d, w });
+      if (last) continue;
+      // children along the upper rim (psi measured from the tip, degrees)
+      // the last generation is a crown of 3-5 little nubs
+      const n = lobesSet ? lobes : level >= levels - 2 ? rng.int(3, 5) : Math.max(1, lobes + (rng.chance(0.4 * irr) ? -1 : 0));
+      const span = n > 1 ? lerp(50, 70, rng.next()) : 0;
+      const mainI = Math.floor(n / 2);
+      for (let i = 0; i < n; i++) {
+        const psi = (n > 1 ? lerp(-span, span, i / (n - 1)) : 0) + rng.range(-12, 12) * irr;
+        const a = psi * D2R;
+        const yy = (L / 2) * (1 + Math.cos(a));
+        const sN = 1 - 0.5 * Math.pow(clamp(1 - yy / (L * 0.58), 0, 1), 1.5);
+        const rim = vadd(base, vadd(vscale(w, (W / 2) * Math.sin(a) * sN), vscale(c.d, yy)));
+        let d = vnorm(vadd(vscale(w, Math.sin(a) * 1.1), vscale(c.d, Math.cos(a))));
+        // tip forward / back out of the parent's plane, and keep growing upward-ish
+        d = vnorm(vadd(d, vscale(vcross(c.d, w), rng.range(-0.45, 0.45))));
+        d = liftDir(d, 0.05, 0.25);
+        const main = i === mainI;
+        const sz = (1 - 0.22 * Math.abs(Math.sin(a))) * rng.range(1 - 0.3 * irr, 1 + 0.15 * irr) * (main ? 1.08 : 1);
+        // only the main child is sure to carry on; side ones branch on with a chance (regularity)
+        const goOn = main || rng.chance(lerp(0.15, 0.85, reg));
+        const nl = goOn ? level + 1 : levels - 1; // a side lobe that stops is drawn as the last level
+        queue.push({ rim, d, wRef: w, L: L * ratio * sz * (goOn ? 1 : Math.pow(ratio, Math.max(0, levels - 2 - level))), level: nl, main });
+      }
+    }
+    // fruit (tunas): small plump ovoids on the rims of the outer pads
+    if (fruit) {
+      const fc = varyColor(rng.pick(['#a8304a', '#b83a5a', '#c8574a', '#d08a3a']), rng, 0.04);
+      const kf = k0.with({ group: 'fruit', color: fc, color2: shade(fc, -0.15), wobble: 0.002 });
+      const outer = lobesOut.filter((l) => l.level >= 1 && l.level <= Math.max(1, levels - 2));
+      const fr = clamp(Wb * 0.05, 0.012, 0.04);
+      for (const l of outer.slice(0, 10)) {
+        for (let i = 0, m = rng.int(1, 3); i < m; i++) {
+          const a = rng.range(-60, 60) * D2R;
+          const p = vadd(l.base, vadd(vscale(l.w, (l.W / 2) * Math.sin(a) * 0.95), vscale(l.d, (l.L / 2) * (1 + Math.cos(a) * 0.97))));
+          const fd = vnorm(vadd(vscale(l.w, Math.sin(a)), vscale(l.d, Math.cos(a))));
+          parts.push(kf.pillow({ outline: padOutline(fr * 1.5, fr * 2.2, 0.6, 10), center: vsub(p, vscale(fd, fr * 0.5)), u: perpPart(l.w, fd), v: fd, thickness: fr * 1.4, name: 'fruit' }));
+        }
+      }
+    }
+    // voxel: the whole plant at about 1 % of the base width; lobes thinner than ~4 voxels keep a
+    // finer fine-detail voxel so the tiny nubs survive fusing (see README "fine detail")
+    const voxel = clamp(Wb * 0.0105, 0.003, 0.012);
+    for (const p of parts) {
+      if (!padParts.has(p)) continue;
+      const th = 2 * (p.inflate.maxThickness ?? 0);
+      if (th > 0 && th < voxel * 4) { p.detail = true; p.detailVoxel = Math.max(voxel / 4, th / 4.5); }
+    }
+    const t = thing('fractal_cactus', parts, { voxelSize: voxel, blend: voxel * 2.6 }, { center: true });
+    t.meta = { lobes: lobesOut.length, levels };
+    return t;
   },
 });
 

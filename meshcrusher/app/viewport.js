@@ -5,6 +5,17 @@
 // tools; hits use each part's projected geometry), a transform gizmo that moves the whole
 // selection as a rigid set (rotate / scale about the selection centre or each part's own pivot), and the
 // touch-up paint brush (raycast, brush ring, live dabs into the texture canvas).
+//
+// Spine deformers (src/deform/spine.js): the preview meshes (and their outline rims) of the parts a
+// spine targets are warped on the fly (_applySpines: world positions through the same warpPoints as the
+// full build, per fuse set so the fade matches, then back into the part's local space). Picking, box
+// select, bounds and the gizmo use the warped meshes; the sketch pad's silhouettes use the un-warped
+// ones (the pad edits un-warped outlines). The active spine shows its curve, its rest curve (faint,
+// dashed) and its control points; clicking a point selects it (Shift / Ctrl toggles) and the gizmo
+// then moves / rotates / scales the selected points about their centroid (hooks.moveSpinePoints).
+// The "Spine points" mode (setSpineMode) shows every spine's handles and selects across spines (click,
+// marquee); with soft selection on (setSpineFalloff), unselected points near the selection follow the
+// gesture partly (src/deform/softsel.js; weights fixed at gesture start, tinted handles, radius rings).
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -12,6 +23,8 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { log, reportError, round, clamp, isTyping } from './util.js';
 import { groupColor, analyzeGroups, fuseOf } from './blendInfo.js';
 import { hasDeform, makeDeformer, deformExtent, effectiveDeform } from './deformEdit.js';
+import { effectiveSpines, spinesKey, spineTargetsPart, warpPoints, sampleSpineCurve } from '../src/deform/spine.js';
+import { softWeights, softGestureMoves } from '../src/deform/softsel.js';
 
 const D2R = Math.PI / 180;
 const R2D = 180 / Math.PI;
@@ -53,6 +66,11 @@ export function previewKey(seed, part) {
 }
 
 const DEFORM_COLOR = 0xff5ad2; // bend / twist / flare axis: magenta here and in the sketch pad
+const SPINE_COLOR = 0x3fe0c5;  // spine deformers: teal curves and control points
+const SPINE_PICK_PX = 10;      // click radius of a spine control point (screen pixels)
+const SOFT_COLOR = 0xffa23a;   // soft selection: handles tinted towards orange by weight, radius rings
+const SOFT_RINGS_MAX = 48;     // radius rings drawn around at most this many selected points
+const spineTargetsPartIdx = (s, doc, pi) => spineTargetsPart(s, doc.parts[pi]);
 
 function meshToGeometry(m, { linearColors = true } = {}) {
   const g = new THREE.BufferGeometry();
@@ -129,6 +147,60 @@ export function triRectOverlap(ax, ay, bx, by, cx, cy, x0, y0, x1, y1) {
   return true;
 }
 
+/**
+ * Scale-gizmo speed fix. Stock TransformControls scales by the ratio of the pointer's distance from
+ * the gizmo centre now / at the grab: fine on the axis handles (grabbed ~half a gizmo out), but the
+ * centre (uniform) handle is grabbed a few pixels from the centre, so dividing by that tiny distance
+ * made a uniform drag 7-130x faster than an axis drag (and it could only grow); the plane handles sit
+ * 0.15 gizmo units out, so ~3x faster. Here the centre and plane handles use the axis handles' own
+ * reference length instead (half a gizmo, where the axis cubes sit): factor = 1 + drag / L, from the
+ * grab point, so the same pointer travel gives the same factor as an axis drag, nothing compounds and
+ * returning to the grab point gives 1. Shrinking mirrors growing (1 / (1 + drag / L)), so it never
+ * collapses to 0. Centre handle: drag right or up grows, left or down shrinks.
+ * Axis handles keep the stock behaviour.
+ */
+function patchScaleGizmo(g) {
+  const stockMove = g.pointerMove.bind(g);
+  const ray = new THREE.Raycaster();
+  const off = new THREE.Vector3(), v = new THREE.Vector3(), qInv = new THREE.Quaternion(), f = new THREE.Vector3();
+  const MIN = 0.01;
+  const factor = (d, L) => Math.max(MIN, d >= 0 ? 1 + d / L : 1 / (1 - d / L));
+  g.pointerMove = function (pointer) {
+    const axis = this.axis;
+    if (this.mode !== 'scale' || !this.dragging || !this.object || !['XYZ', 'XY', 'YZ', 'XZ'].includes(axis) || (pointer && pointer.button !== -1)) return stockMove(pointer);
+    if (pointer) ray.setFromCamera(pointer, this.camera);
+    const hit = ray.intersectObject(this._plane, true)[0];
+    if (!hit) return;
+    this.pointEnd.copy(hit.point).sub(this.worldPositionStart);
+    const cam = this.camera;
+    cam.updateMatrixWorld();
+    // the gizmo's on-screen unit, as TransformControls sizes its handles; axis cubes sit at 0.5 of it
+    const fac = cam.isOrthographicCamera
+      ? (cam.top - cam.bottom) / cam.zoom
+      : this.worldPositionStart.distanceTo(v.setFromMatrixPosition(cam.matrixWorld)) * Math.min(1.9 * Math.tan(Math.PI * cam.fov / 360) / cam.zoom, 7);
+    const L = Math.max(1e-9, 0.5 * fac * this.size / 4);
+    off.copy(this.pointEnd).sub(this.pointStart);
+    if (axis === 'XYZ') {
+      // drag in the camera plane: right and up grow, left and down shrink
+      const e = cam.matrixWorld.elements;
+      const d = off.dot(v.set(e[0], e[1], e[2]).normalize()) + off.dot(v.set(e[4], e[5], e[6]).normalize());
+      const s = factor(d, L);
+      f.set(s, s, s);
+    } else {
+      // plane handle: each of its two axes as if its own axis handle were dragged
+      off.applyQuaternion(qInv.copy(this.worldQuaternionStart).invert());
+      f.set(axis.includes('X') ? factor(off.x, L) : 1, axis.includes('Y') ? factor(off.y, L) : 1, axis.includes('Z') ? factor(off.z, L) : 1);
+    }
+    const o = this.object;
+    o.scale.copy(this._scaleStart).multiply(f);
+    if (this.scaleSnap) {
+      for (const k of ['x', 'y', 'z']) if (axis.includes(k.toUpperCase())) o.scale[k] = Math.round(o.scale[k] / this.scaleSnap) * this.scaleSnap || this.scaleSnap;
+    }
+    this.dispatchEvent({ type: 'change' });
+    this.dispatchEvent({ type: 'objectChange' });
+  };
+}
+
 function hexToRgb255(hex) {
   const h = String(hex || '#888888').replace('#', '');
   const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16) || 0;
@@ -165,6 +237,8 @@ export class Viewport {
     this.marquee = null;
     this.dragStart = null;
     this.selectTool = false;     // box-select tool (Q) instead of a gizmo tool
+    this.spineMode = false;      // "Spine points" mode (K): every spine's handles, picking / marquee select points
+    this.spineFalloff = { on: false, radius: 0.2, shape: 'smooth' }; // soft selection (UI state, set by main)
     this.pivotMode = 'center';   // multi-selection rotate / scale pivot, see setPivotMode
     this.deformOpen = false;     // inspector "Bend / twist / flare" section open: show the axis even unbent
 
@@ -209,7 +283,11 @@ export class Viewport {
     this.partsRoot = new THREE.Group();
     this.fullRoot = new THREE.Group();
     this.dummyRoot = new THREE.Group();
-    this.scene.add(this.partsRoot, this.fullRoot, this.dummyRoot);
+    this.spineRoot = new THREE.Group(); // spine curves + control points (overlay)
+    this.scene.add(this.partsRoot, this.fullRoot, this.dummyRoot, this.spineRoot);
+    this._spineKey = null;      // what the preview warp was computed for
+    this._spineDrawKey = null;  // what the spine overlay was drawn for
+    this.lastSpineMs = 0;       // time of the last preview warp (ms)
 
     // gizmo pivot: the gizmo is always attached to this helper, never to a part node, so one
     // code path moves 1..n parts / planes as a rigid set
@@ -226,6 +304,7 @@ export class Viewport {
 
     this.gizmo = new TransformControls(this.camera, r.domElement);
     this.gizmo.setSize(0.8);
+    patchScaleGizmo(this.gizmo);
     const helper = typeof this.gizmo.getHelper === 'function' ? this.gizmo.getHelper() : this.gizmo;
     this.scene.add(helper);
     this.gizmo.addEventListener('change', () => this.invalidate());
@@ -234,7 +313,7 @@ export class Viewport {
       this.gizmoDragging = !!e.value;
       try {
         if (e.value) this._beginGizmoDrag();
-        else { this.dragStart = null; this.store.endGesture(); this._syncPivot(); if (this.onGestureEnd) this.onGestureEnd(); }
+        else { this.dragStart = null; this.store.endGesture(); this._syncPivot(); this._syncSpines(); if (this.onGestureEnd) this.onGestureEnd(); }
       } catch (err) { reportError(err, 'gizmo'); }
     });
     this.gizmo.addEventListener('objectChange', () => {
@@ -275,6 +354,12 @@ export class Viewport {
     // capture phase on the container: runs before OrbitControls / TransformControls see the
     // pointerdown, so paint strokes and marquee drags can claim it exclusively
     container.addEventListener('pointerdown', (e) => this._onCaptureDown(e), true);
+    // Spine points mode + falloff: Alt+wheel changes the falloff radius (before OrbitControls zooms)
+    container.addEventListener('wheel', (e) => {
+      if (!this.spineMode || !e.altKey || !this.spineFalloff.on || e.target !== this.renderer.domElement) return;
+      e.preventDefault(); e.stopPropagation();
+      if (this.hooks.onFalloffWheel) this.hooks.onFalloffWheel(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+    }, { capture: true, passive: false });
     r.domElement.addEventListener('pointermove', (e) => {
       // re-render on hover only for the gizmo's handle highlight (no buttons down, gizmo shown)
       if (this.gizmo.object && !e.buttons) this.invalidate();
@@ -420,16 +505,48 @@ export class Viewport {
     if (!['translate', 'rotate', 'scale', 'select'].includes(mode)) return;
     this.selectTool = mode === 'select';
     if (!this.selectTool) this.gizmo.setMode(mode);
-    const M = THREE.MOUSE;
-    this.controls.mouseButtons = this.selectTool
-      ? { LEFT: M.ROTATE, MIDDLE: M.PAN, RIGHT: M.ROTATE }
-      : { LEFT: M.ROTATE, MIDDLE: M.DOLLY, RIGHT: M.PAN };
+    this._applyMouseButtons();
     this.renderer.domElement.style.cursor = this.paintTool ? 'crosshair' : '';
     this._syncPivot();
     this.invalidate();
   }
 
+  /** Select tool and Spine points mode: left-drag is a marquee, so the camera orbits with the right button. */
+  _applyMouseButtons() {
+    const M = THREE.MOUSE;
+    this.controls.mouseButtons = this.selectTool || this.spineMode
+      ? { LEFT: M.ROTATE, MIDDLE: M.PAN, RIGHT: M.ROTATE }
+      : { LEFT: M.ROTATE, MIDDLE: M.DOLLY, RIGHT: M.PAN };
+  }
+
   get toolMode() { return this.selectTool ? 'select' : this.gizmo.mode; }
+
+  /**
+   * "Spine points" mode: every spine shows its curve and handles (disabled ones dimmed); a click picks a
+   * handle of any spine, a left-drag on empty space box-selects handles; parts are never picked; the
+   * gizmo (W / E / R) moves the selected points of all spines together. Off: only the active spine's
+   * handles, as before.
+   */
+  setSpineMode(on) {
+    on = !!on;
+    if (this.spineMode === on) return;
+    this.spineMode = on;
+    this._applyMouseButtons();
+    this._syncSpines(true);
+    this._syncPivot();
+    this.invalidate();
+  }
+
+  /** Soft-selection settings { on, radius (m), shape }. Mid-drag: the weights follow the new radius. */
+  setSpineFalloff(f) {
+    this.spineFalloff = { ...this.spineFalloff, ...(f || {}) };
+    const st = this.dragStart;
+    if (st && st.spine && this.gizmoDragging) {
+      this._spineSoftItems(st);
+      try { this._onGizmoChange(); } catch (err) { reportError(err, 'gizmo'); }
+    }
+    this._syncSpines(true);
+  }
 
   /**
    * Pivot for rotating / scaling a multi-selection: 'center' = the centre of the selection's
@@ -475,6 +592,8 @@ export class Viewport {
     }
     this._syncDummies();
     this.partsRoot.updateMatrixWorld(true);
+    this._applySpines();
+    this._syncSpines();
     this._syncSelection();
     this._applyMaterials();
     this._applyVisibility();
@@ -484,6 +603,7 @@ export class Viewport {
   }
 
   _disposeNodeExtras(o) {
+    this._unwarp(o);
     if (o.outline) { o.outline.geometry.dispose(); o.outline.material.dispose(); }
     if (o.plane) { o.plane.geometry.dispose(); o.plane.material.dispose(); }
     this._disposeDeformOverlay(o);
@@ -495,12 +615,15 @@ export class Viewport {
     if (!entry) return; // keep the previous mesh until the new inflation arrives (no flicker)
     if (entry.used !== undefined) entry.used = performance.now();
     o.meshKey = o.key;
+    this._unwarp(o);
+    this._spineKey = null; // the new mesh is un-warped: let _applySpines redo it
     if (o.mesh) { o.node.remove(o.mesh); if (o.mesh.material !== this.clayMat) o.mesh.material.dispose(); o.mesh = null; }
     if (o.wire) { o.node.remove(o.wire); o.wire = null; }
     if (!entry || !entry.geometry) return;
     const mat = new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     mat.onBeforeCompile = hatchHook;
     o.mesh = new THREE.Mesh(entry.geometry, mat);
+    o.baseGeom = entry.geometry; // un-warped (spines warp a private copy, see _applySpines)
     o.mesh.userData.partId = o.node.userData.partId;
     o.wire = new THREE.Mesh(entry.geometry, this.wireMat);
     o.wire.raycast = noRaycast;
@@ -531,6 +654,8 @@ export class Viewport {
    * extent comes from the resolved outline (the mesh's own boundary lies on that curve).
    */
   _buildOutline(o) {
+    this._unwarp(o);
+    this._spineKey = null; // the rim is rebuilt un-warped
     if (o.outline) { o.node.remove(o.outline); o.outline.geometry.dispose(); o.outline.material.dispose(); o.outline = null; }
     if (o.plane) { o.node.remove(o.plane); o.plane.geometry.dispose(); o.plane.material.dispose(); o.plane = null; }
     this._disposeDeformOverlay(o);
@@ -555,6 +680,7 @@ export class Viewport {
     this._buildDeformOverlay(o, d, pts, f, flat);
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    o.outlineBase = arr.slice(); // un-warped rim (spines)
     o.outline = new THREE.LineLoop(g, new THREE.LineBasicMaterial({ color: 0xffcc44, depthTest: false, transparent: true }));
     o.outline.renderOrder = 10;
     o.outline.raycast = noRaycast;
@@ -595,6 +721,355 @@ export class Viewport {
     cg.setAttribute('position', new THREE.BufferAttribute(new Float32Array([px - r, py, 0, px + r, py, 0, px, py - r, 0, px, py + r, 0, px, py, -r, px, py, r]), 3));
     o.axisPivot = top(new THREE.LineSegments(cg, new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true })), 12);
     o.node.add(o.axis, o.axisPivot);
+  }
+
+  // ---- spine deformers ------------------------------------------------------------------
+
+  /** Put a part's un-warped preview geometry and outline rim back. */
+  _unwarp(o) {
+    if (o.warpGeom) {
+      if (o.mesh && o.baseGeom) o.mesh.geometry = o.baseGeom;
+      if (o.wire && o.baseGeom) o.wire.geometry = o.baseGeom;
+      o.warpGeom.dispose();
+      o.warpGeom = null;
+    }
+    if (o.rimWarped && o.outline && o.outlineBase) {
+      const a = o.outline.geometry.getAttribute('position');
+      a.array.set(o.outlineBase);
+      a.needsUpdate = true;
+      o.outline.geometry.computeBoundingSphere();
+    }
+    o.rimWarped = false;
+  }
+
+  /**
+   * Warp the preview meshes (and outline rims) of the parts the document's spines target, live.
+   * Same maths as the full build (warpPoints), one point set per fuse set (so `fade` reaches the same
+   * neighbours as in the fused mesh). Recomputed only when the spines, the meshes or the transforms change.
+   */
+  _applySpines() {
+    const doc = this.store.thing;
+    const eff = effectiveSpines(doc);
+    const sk = eff.length ? spinesKey(doc) : '';
+    let key = sk;
+    if (sk) for (const [id, o] of this.partObjs) key += `|${id}:${o.meshKey || ''}:${o.outlineKey || ''}:${o.part ? JSON.stringify(o.part.transform) + o.part.group : ''}`;
+    if (key === this._spineKey) return;
+    this._spineKey = key;
+    for (const o of this.partObjs.values()) this._unwarp(o);
+    if (!sk) { this.invalidate(); return; }
+    const t0 = performance.now();
+    const sets = new Map(); // fuse set -> [{ o, pi }]
+    doc.parts.forEach((p, pi) => {
+      const o = this.partObjs.get(p.id);
+      if (!o || !o.mesh || !o.baseGeom) return;
+      const f = fuseOf(p, doc);
+      if (!sets.has(f)) sets.set(f, []);
+      sets.get(f).push({ o, pi });
+    });
+    const v = new THREE.Vector3();
+    for (const items of sets.values()) {
+      if (!items.some((it) => eff.some((s) => spineTargetsPartIdx(s, doc, it.pi)))) continue;
+      // one point set: every mesh vertex, then every rim point (rims never act as fade sources)
+      const chunks = [];
+      let V = 0;
+      for (const it of items) {
+        const base = it.o.baseGeom.getAttribute('position');
+        chunks.push({ it, kind: 'mesh', start: V, n: base.count, src: base.array });
+        V += base.count;
+        if (it.o.outline && it.o.outlineBase) { chunks.push({ it, kind: 'rim', start: V, n: it.o.outlineBase.length / 3, src: it.o.outlineBase }); V += it.o.outlineBase.length / 3; }
+      }
+      const pos = new Float32Array(V * 3), pidx = new Int32Array(V), fadeSrc = new Uint8Array(V);
+      for (const c of chunks) {
+        const M = c.it.o.node.matrixWorld;
+        for (let i = 0; i < c.n; i++) {
+          v.set(c.src[3 * i], c.src[3 * i + 1], c.src[3 * i + 2]).applyMatrix4(M);
+          const k = c.start + i;
+          pos[3 * k] = v.x; pos[3 * k + 1] = v.y; pos[3 * k + 2] = v.z;
+          pidx[k] = c.it.pi;
+          fadeSrc[k] = c.kind === 'mesh' ? 1 : 0;
+        }
+      }
+      const before = pos.slice();
+      if (!warpPoints(doc, pos, pidx, { fadeSource: fadeSrc, spines: eff })) continue;
+      for (const c of chunks) {
+        let changed = false;
+        for (let k = c.start * 3; k < (c.start + c.n) * 3; k++) if (pos[k] !== before[k]) { changed = true; break; }
+        if (!changed) continue;
+        const o = c.it.o;
+        const inv = o.node.matrixWorld.clone().invert();
+        const local = new Float32Array(c.n * 3);
+        for (let i = 0; i < c.n; i++) {
+          const k = c.start + i;
+          if (pos[3 * k] === before[3 * k] && pos[3 * k + 1] === before[3 * k + 1] && pos[3 * k + 2] === before[3 * k + 2]) {
+            local[3 * i] = c.src[3 * i]; local[3 * i + 1] = c.src[3 * i + 1]; local[3 * i + 2] = c.src[3 * i + 2]; // untouched: exact
+            continue;
+          }
+          v.set(pos[3 * k], pos[3 * k + 1], pos[3 * k + 2]).applyMatrix4(inv);
+          local[3 * i] = v.x; local[3 * i + 1] = v.y; local[3 * i + 2] = v.z;
+        }
+        if (c.kind === 'mesh') {
+          const g = new THREE.BufferGeometry();
+          g.setAttribute('position', new THREE.BufferAttribute(local, 3));
+          if (o.baseGeom.index) g.setIndex(o.baseGeom.index);
+          g.computeVertexNormals();
+          g.computeBoundingBox();
+          g.computeBoundingSphere();
+          o.warpGeom = g;
+          o.mesh.geometry = g;
+          if (o.wire) o.wire.geometry = g;
+        } else {
+          const a = o.outline.geometry.getAttribute('position');
+          a.array.set(local);
+          a.needsUpdate = true;
+          o.outline.geometry.computeBoundingSphere();
+          o.rimWarped = true;
+        }
+      }
+    }
+    this.lastSpineMs = performance.now() - t0;
+    this.invalidate();
+  }
+
+  /** Spines whose handles are shown: every spine in the Spine points mode, else only the active one. */
+  _handleSpines() {
+    const st = this.store;
+    if (this.spineMode) return st.thing.spines || [];
+    const a = st.activeSpine;
+    return a ? [a] : [];
+  }
+
+  /** Every control point of every spine: [{ key, spineId, index, p, soft }] (soft: its spine is enabled). */
+  _spinePointRecords() {
+    const out = [];
+    for (const s of this.store.thing.spines || []) s.points.forEach((p, i) => out.push({ key: s.id + ':' + i, spineId: s.id, index: i, p, soft: s.enabled !== false }));
+    return out;
+  }
+
+  /** Soft-selection weights to show (Map key -> w, selected = 1): the gesture's while dragging. null = off. */
+  _softWeightsNow() {
+    const f = this.spineFalloff;
+    if (!this.spineMode || !f.on || !this.store.spinePts.size) return null;
+    if (this.dragStart && this.dragStart.spine && this.dragStart.weights) return this.dragStart.weights;
+    return softWeights(this._spinePointRecords(), this.store.spinePts, f);
+  }
+
+  /**
+   * Spine overlay: every spine's curve (faint), the active spine's rest curve (dashed) and the handles of
+   * the shown spines (_handleSpines). Soft selection: unselected handles tinted by weight and a radius
+   * ring (three great circles) around each selected point.
+   */
+  _syncSpines(force = false) {
+    const st = this.store;
+    const spines = st.thing.spines || [];
+    const f = this.spineFalloff;
+    const key = JSON.stringify([spines, st.spineId, [...st.spinePts], this.spineMode, this.spineMode && f.on ? [f.radius, f.shape] : 0, !!(this.dragStart && this.dragStart.weights)]);
+    if (!force && key === this._spineDrawKey) return;
+    this._spineDrawKey = key;
+    for (const c of [...this.spineRoot.children]) {
+      this.spineRoot.remove(c);
+      c.geometry.dispose();
+      c.material.dispose();
+    }
+    const top = (obj, order) => { obj.raycast = noRaycast; obj.renderOrder = order; obj.frustumCulled = false; return obj; };
+    const line = (pts, mat) => {
+      const a = new Float32Array(pts.length * 3);
+      pts.forEach((p, i) => { a[3 * i] = p[0]; a[3 * i + 1] = p[1]; a[3 * i + 2] = p[2]; });
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(a, 3));
+      return new THREE.Line(g, mat);
+    };
+    const shown = new Set(this._handleSpines().map((s) => s.id));
+    const weights = this._softWeightsNow();
+    const on = new THREE.Color(0xffffff), soft = new THREE.Color(SOFT_COLOR), tmp = new THREE.Color();
+    for (const s of spines) {
+      const active = s.id === st.spineId;
+      const handles = shown.has(s.id);
+      const col = s.enabled === false ? 0x8a9096 : SPINE_COLOR;
+      this.spineRoot.add(top(line(sampleSpineCurve(s.points, 16), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: active ? 1 : handles ? (s.enabled === false ? 0.45 : 0.8) : 0.4, depthTest: false })), active ? 22 : 20));
+      if (!handles) continue;
+      if (active) {
+        const rest = top(line(sampleSpineCurve(s.rest, 16), new THREE.LineDashedMaterial({ color: col, dashSize: 0.015, gapSize: 0.012, transparent: true, opacity: 0.4, depthTest: false })), 21);
+        rest.computeLineDistances();
+        this.spineRoot.add(rest);
+      }
+      const n = s.points.length;
+      const a = new Float32Array(n * 3), c = new Float32Array(n * 3);
+      const off = new THREE.Color(col);
+      s.points.forEach((p, i) => {
+        a[3 * i] = p[0]; a[3 * i + 1] = p[1]; a[3 * i + 2] = p[2];
+        const k = s.id + ':' + i;
+        const w = weights && !st.spinePts.has(k) ? weights.get(k) || 0 : 0;
+        const cc = st.spinePts.has(k) ? on : w > 0 ? tmp.copy(off).lerp(soft, 0.25 + 0.75 * w) : off;
+        c[3 * i] = cc.r; c[3 * i + 1] = cc.g; c[3 * i + 2] = cc.b;
+      });
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(a, 3));
+      g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+      const pts = top(new THREE.Points(g, new THREE.PointsMaterial({ size: s.enabled === false ? 7 : 9, sizeAttenuation: false, vertexColors: true, depthTest: false, transparent: true, opacity: s.enabled === false ? 0.7 : 1 })), 23);
+      pts.userData.spineId = s.id;
+      this.spineRoot.add(pts);
+    }
+    if (weights && f.radius > 0) {
+      // radius: three great circles around each selected point (where the falloff reaches 0)
+      const sel = this.store.spinePointList.slice(0, SOFT_RINGS_MAX);
+      const SEG = 40;
+      const a = new Float32Array(sel.length * 3 * SEG * 2 * 3);
+      let o = 0;
+      for (const q of sel) {
+        const p = this.store.getSpine(q.spineId).points[q.index];
+        for (let ax = 0; ax < 3; ax++) {
+          for (let j = 0; j < SEG; j++) {
+            for (const t of [j, j + 1]) {
+              const ang = (t / SEG) * Math.PI * 2, u = Math.cos(ang) * f.radius, v = Math.sin(ang) * f.radius;
+              const d = ax === 0 ? [0, u, v] : ax === 1 ? [u, 0, v] : [u, v, 0];
+              a[o++] = p[0] + d[0]; a[o++] = p[1] + d[1]; a[o++] = p[2] + d[2];
+            }
+          }
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(a, 3));
+      const rings = top(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: SOFT_COLOR, transparent: true, opacity: 0.35, depthTest: false })), 19);
+      rings.userData.falloffRings = sel.length;
+      this.spineRoot.add(rings);
+    }
+    this.invalidate();
+  }
+
+  /** Spine selection changed (store 'spine' event). */
+  onSpine() {
+    this._syncSpines(true);
+    this._syncPivot();
+    this.invalidate();
+  }
+
+  /** Screen position (client px) of a world point, or null behind the camera. */
+  _spineScreen(p, rect, v = new THREE.Vector3()) {
+    v.set(p[0], p[1], p[2]).project(this.camera);
+    if (v.z > 1 || v.z < -1) return null;
+    return [rect.left + (v.x + 1) / 2 * rect.width, rect.top + (1 - v.y) / 2 * rect.height];
+  }
+
+  /** Shown control point under the cursor (nearest within SPINE_PICK_PX): 'spineId:index' or null. */
+  _spineHandleAt(e) {
+    if (this.paintTool) return null;
+    const list = this._handleSpines();
+    if (!list.length) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.camera.updateMatrixWorld();
+    const v = new THREE.Vector3();
+    let best = null, bd = SPINE_PICK_PX;
+    for (const s of list) s.points.forEach((p, i) => {
+      const xy = this._spineScreen(p, rect, v);
+      if (!xy) return;
+      const d = Math.hypot(xy[0] - e.clientX, xy[1] - e.clientY);
+      if (d <= bd) { bd = d; best = s.id + ':' + i; }
+    });
+    return best;
+  }
+
+  /** Keys of the shown control points inside a marquee rectangle (client px). */
+  _spineKeysInRect(m) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.camera.updateMatrixWorld();
+    const x0 = Math.min(m.x0, m.x1), x1 = Math.max(m.x0, m.x1), y0 = Math.min(m.y0, m.y1), y1 = Math.max(m.y0, m.y1);
+    const v = new THREE.Vector3();
+    const out = [];
+    for (const s of this._handleSpines()) s.points.forEach((p, i) => {
+      const xy = this._spineScreen(p, rect, v);
+      if (xy && xy[0] >= x0 && xy[0] <= x1 && xy[1] >= y0 && xy[1] <= y1) out.push(s.id + ':' + i);
+    });
+    return out;
+  }
+
+  _spinePointHint() {
+    if (!this.hooks.onHint) return;
+    const n = this.store.spinePts.size;
+    const nS = new Set([...this.store.spinePts].map((k) => k.slice(0, k.lastIndexOf(':')))).size;
+    this.hooks.onHint(n ? `${n} spine point${n > 1 ? 's' : ''} selected${nS > 1 ? ` on ${nS} spines` : ''} — W / E / R: move, rotate or scale them with the gizmo` : 'No spine point selected');
+  }
+
+  /**
+   * Click on a shown control point: select it (Shift / Ctrl / Cmd toggles). In the Spine points mode
+   * the clicked point's spine becomes the inspected one and other spines' points stay selected.
+   * Returns true if one was hit.
+   */
+  _pickSpinePoint(e) {
+    const k = this._spineHandleAt(e);
+    if (!k) return false;
+    const toggle = e.shiftKey || e.ctrlKey || e.metaKey;
+    const willBeOn = !toggle || !this.store.spinePts.has(k);
+    const opts = this.spineMode && willBeOn ? { spineId: k.slice(0, k.lastIndexOf(':')) } : {};
+    if (toggle) this.store.setSpinePoints([k], { toggle: true, ...opts });
+    else this.store.setSpinePoints([k], opts);
+    this._spinePointHint();
+    return true;
+  }
+
+  /** Spine points mode click (no drag): a handle is picked; empty space without modifiers clears the points. */
+  _spineClick(e, op) {
+    if (this._pickSpinePoint(e)) return;
+    if (op === 'replace' && this.store.spinePts.size) { this.store.setSpinePoints([]); this._spinePointHint(); }
+  }
+
+  /** Spine points mode marquee result: replace / add / remove the points; the inspected spine follows. */
+  _applySpineSelection(keys, op) {
+    const st = this.store;
+    const before = st.spinePts.size;
+    if (op === 'remove') st.setSpinePoints(keys, { remove: true });
+    else {
+      const onActive = (k) => !!st.spineId && k.startsWith(st.spineId + ':');
+      const keepActive = keys.some(onActive) || (op === 'add' && [...st.spinePts].some(onActive));
+      const sid = keys.length ? (keepActive ? st.spineId : keys[0].slice(0, keys[0].lastIndexOf(':'))) : undefined;
+      st.setSpinePoints(keys, { add: op === 'add', spineId: sid });
+    }
+    const n = st.spinePts.size;
+    if (this.hooks.onHint) {
+      const delta = op === 'remove' ? ` (${before - n} removed)` : op === 'add' ? ` (${Math.max(0, n - before)} added)` : '';
+      this.hooks.onHint(`${n} spine point${n === 1 ? '' : 's'} selected${delta}`);
+    }
+  }
+
+  /** Ctrl+A in the Spine points mode: every shown control point. Returns the count. */
+  selectAllSpinePoints() {
+    const keys = [];
+    for (const s of this._handleSpines()) s.points.forEach((_, i) => keys.push(s.id + ':' + i));
+    const sid = this.store.spineId && keys.some((k) => k.startsWith(this.store.spineId + ':')) ? this.store.spineId : keys.length ? keys[0].slice(0, keys[0].lastIndexOf(':')) : undefined;
+    this.store.setSpinePoints(keys, { spineId: sid });
+    this._spinePointHint();
+    return keys.length;
+  }
+
+  /** Selected spine points with their positions: [{ spineId, index, p: [x,y,z] }]. */
+  _spineGizmoPoints() {
+    if (this.paintTool || this.selectTool) return [];
+    const out = [];
+    for (const q of this.store.spinePointList) {
+      const s = this.store.getSpine(q.spineId);
+      if (s && s.points[q.index]) out.push({ ...q, p: s.points[q.index] });
+    }
+    return out;
+  }
+
+  /**
+   * Soft selection for a spine gesture (dragStart st): unselected points of enabled spines within the
+   * falloff radius of the nearest selected point, measured at gesture start, with their weights. Called
+   * again when the radius changes mid-drag: points that drop out get weight 0 (back to where they were).
+   */
+  _spineSoftItems(st) {
+    const f = this.spineFalloff;
+    const prev = st.soft || [];
+    st.soft = [];
+    st.weights = null;
+    if (this.spineMode && f.on) {
+      if (!st.records) st.records = this._spinePointRecords().map((r) => ({ ...r, p: r.p.slice() }));
+      const sel = new Set(st.pts.map((q) => q.spineId + ':' + q.index));
+      const w = softWeights(st.records, sel, f);
+      st.weights = w;
+      st.soft = st.records.filter((r) => !sel.has(r.key) && w.has(r.key)).map((r) => ({ key: r.key, spineId: r.spineId, index: r.index, p: r.p, w: w.get(r.key) }));
+    }
+    const now = new Set(st.soft.map((q) => q.key));
+    for (const q of prev) if (!now.has(q.key)) st.soft.push({ ...q, w: 0 });
   }
 
   // ---- dummy planes ----------------------------------------------------------------------
@@ -679,6 +1154,7 @@ export class Viewport {
         }
       }
       for (const o of this.partObjs.values()) if (o.meshKey !== o.key && this.previewCache.has(o.key)) this._attachPreview(o);
+      this._applySpines();
       this._applyMaterials();
       this._applyVisibility();
       this._syncPivot(); // centroid of a multi-selection depends on the mesh bounds
@@ -753,7 +1229,7 @@ export class Viewport {
       }
       let m = this.silPool[n];
       if (!m) { m = new THREE.Mesh(undefined, mat); m.matrixAutoUpdate = false; m.frustumCulled = false; this.silPool[n] = m; this.silScene.add(m); }
-      m.geometry = o.mesh.geometry;
+      m.geometry = o.baseGeom || o.mesh.geometry; // the pad works un-warped (spines)
       m.material = mat;
       m.matrix.copy(o.mesh.matrixWorld);
       m.matrixWorld.copy(o.mesh.matrixWorld);
@@ -1142,8 +1618,11 @@ export class Viewport {
     const sel = new Set(this.store.selectedIds);
     const primary = this.store.primaryId;
     for (const [id, o] of this.partObjs) {
-      if (o.mesh) o.mesh.visible = !showFull;
-      if (o.wire) o.wire.visible = !showFull && !!this.opts.wireframe;
+      // hidden part (outliner eye): nothing of it is drawn or pickable (it stays in the document)
+      const hid = !!(o.part && o.part.hidden);
+      o.node.visible = !hid;
+      if (o.mesh) o.mesh.visible = !showFull && !hid;
+      if (o.wire) o.wire.visible = !showFull && !hid && !!this.opts.wireframe;
       const isSel = sel.has(id);
       const show = !!this.opts.planes || isSel;
       if (o.outline) {
@@ -1223,9 +1702,23 @@ export class Viewport {
 
   _syncPivot() {
     if (this.gizmoDragging) return;
-    const items = this.paintTool || this.selectTool ? [] : this._selectionItems();
-    if (!items.length) { if (this.gizmo.object) this.gizmo.detach(); this.invalidate(); return; }
     const pv = this.pivot;
+    // selected spine control points take the gizmo (centroid, world axes)
+    const sp = this._spineGizmoPoints();
+    if (sp.length) {
+      const c = [0, 0, 0];
+      for (const q of sp) for (let k = 0; k < 3; k++) c[k] += q.p[k] / sp.length;
+      pv.position.fromArray(c);
+      pv.quaternion.identity();
+      pv.scale.set(1, 1, 1);
+      pv.updateMatrixWorld(true);
+      if (this.gizmo.object !== pv) this.gizmo.attach(pv);
+      this.invalidate();
+      return;
+    }
+    // Spine points mode: the gizmo only ever moves spine points, never the selected parts
+    const items = this.paintTool || this.selectTool || this.spineMode ? [] : this._selectionItems();
+    if (!items.length) { if (this.gizmo.object) this.gizmo.detach(); this.invalidate(); return; }
     if (items.length === 1) {
       const it = items[0];
       const t = it.kind === 'part' ? it.data.transform : it.data;
@@ -1265,6 +1758,17 @@ export class Viewport {
 
   _beginGizmoDrag() {
     this.pivot.updateMatrixWorld(true);
+    const sp = this._spineGizmoPoints();
+    if (sp.length) {
+      this.dragStart = {
+        spine: true, inv: this.pivot.matrixWorld.clone().invert(), items: [],
+        pts: sp.map((q) => ({ spineId: q.spineId, index: q.index, p: new THREE.Vector3().fromArray(q.p) })),
+        c0: this.pivot.position.toArray(),
+        key: 'spinepts:' + (this._gestureN = (this._gestureN || 0) + 1),
+      };
+      this._spineSoftItems(this.dragStart); // soft selection: weights fixed for the whole drag
+      return;
+    }
     const items = this._selectionItems().map((it) => {
       const t = it.kind === 'part' ? it.data.transform : it.data;
       return {
@@ -1290,6 +1794,20 @@ export class Viewport {
    */
   _onGizmoChange() {
     const st = this.dragStart;
+    if (st && st.spine) {
+      // spine points: D = pivotNow · pivotStart⁻¹ moves / rotates / scales them about their centroid
+      this.pivot.updateMatrixWorld(true);
+      const D = new THREE.Matrix4().multiplyMatrices(this.pivot.matrixWorld, st.inv);
+      const moves = st.pts.map((q) => { const p = q.p.clone().applyMatrix4(D); return { spineId: q.spineId, index: q.index, pos: [round(p.x, 5), round(p.y, 5), round(p.z, 5)] }; });
+      if (st.soft && st.soft.length) {
+        // soft selection: the same gesture interpolated by each point's weight (src/deform/softsel.js)
+        const pv = this.pivot;
+        const g = { pivot: st.c0, t: [pv.position.x - st.c0[0], pv.position.y - st.c0[1], pv.position.z - st.c0[2]], q: pv.quaternion.toArray(), s: pv.scale.toArray() };
+        for (const m of softGestureMoves(st.soft, g)) moves.push({ ...m, pos: m.pos.map((v) => round(v, 5)) });
+      }
+      if (this.hooks.moveSpinePoints) this.hooks.moveSpinePoints(moves, { coalesce: st.key, gesture: true });
+      return;
+    }
     if (!st || !st.items.length) return;
     this.pivot.updateMatrixWorld(true);
     const D = new THREE.Matrix4().multiplyMatrices(this.pivot.matrixWorld, st.inv);
@@ -1363,6 +1881,9 @@ export class Viewport {
 
   /** Click: plain = select one (or clear on empty); Shift / Ctrl / Cmd = toggle. */
   _pick(e) {
+    if (this.spineMode) { this._spineClick(e, e.shiftKey || e.ctrlKey || e.metaKey ? 'add' : 'replace'); return; } // never parts
+    if (this._pickSpinePoint(e)) return;
+    if (this.store.spinePts.size) this.store.setSpinePoints([]); // a click elsewhere leaves the spine points
     const hit = this._raycastSelectable(e);
     const id = hit ? hit.id : null;
     if (e.shiftKey || e.ctrlKey || e.metaKey) { if (id) this.store.toggleSelect(id); }
@@ -1391,6 +1912,12 @@ export class Viewport {
         return; // off the model: let OrbitControls orbit
       }
       if (e.button !== 0 || this.gizmo.axis) return;
+      if (this.spineMode) {
+        // Spine points mode: every left-drag is a marquee over spine handles, a click picks one
+        e.stopPropagation(); e.preventDefault();
+        this._beginMarquee(e, { tool: true, spine: true });
+        return;
+      }
       if (this.selectTool) {
         // Select tool: every plain left-drag is a marquee, a click picks (camera: right / middle / wheel)
         e.stopPropagation(); e.preventDefault();
@@ -1398,7 +1925,7 @@ export class Viewport {
         return;
       }
       // gizmo tools: Shift+drag on empty space box-selects (adds; Ctrl/Alt+Shift removes)
-      if (e.shiftKey && !this._raycastSelectable(e)) {
+      if (e.shiftKey && !this._raycastSelectable(e) && !this._spineHandleAt(e)) {
         e.stopPropagation(); e.preventDefault();
         this._beginMarquee(e, { tool: false });
       }
@@ -1417,9 +1944,9 @@ export class Viewport {
    * On release: replace / add / remove (modifiers at release win, so you can press Shift late).
    * A click (< 4 px) in the Select tool picks the part under the cursor with the same modifiers.
    */
-  _beginMarquee(e, { tool = false } = {}) {
+  _beginMarquee(e, { tool = false, spine = false } = {}) {
     const rect = this.container.getBoundingClientRect();
-    const m = (this.marquee = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, rect, tool, cache: new Map(), raf: null, op: Viewport.marqueeOp(e, tool) });
+    const m = (this.marquee = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, rect, tool, spine, cache: new Map(), raf: null, op: Viewport.marqueeOp(e, tool) });
     const el = this.marqueeEl;
     const canvas = this.renderer.domElement;
     try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -1434,6 +1961,12 @@ export class Viewport {
       m.raf = null;
       if (this.marquee !== m || !big()) return;
       try {
+        if (spine) {
+          const n = this._spineKeysInRect(m).length;
+          const verb = m.op === 'remove' ? 'release to remove' : m.op === 'add' ? 'release to add' : 'release to select';
+          if (this.hooks.onHint) this.hooks.onHint(`Box: ${n} spine point${n === 1 ? '' : 's'} — ${verb} (Shift adds, Ctrl/Alt removes)`);
+          return;
+        }
         const ids = this._idsInRectCached(m);
         const nP = ids.filter((id) => this.store.getPart(id)).length, nD = ids.length - nP;
         const what = `${nP} part${nP === 1 ? '' : 's'}${nD ? ` + ${nD} plane${nD === 1 ? '' : 's'}` : ''}`;
@@ -1459,6 +1992,11 @@ export class Viewport {
       m.x1 = ev.clientX; m.y1 = ev.clientY;
       const op = Viewport.marqueeOp(ev, tool);
       try {
+        if (spine) {
+          if (!big()) this._spineClick(ev, op);
+          else this._applySpineSelection(this._spineKeysInRect(m), op);
+          return;
+        }
         if (!big()) { if (tool) this._clickSelect(ev, op); return; } // gizmo tools: shift-click on empty keeps the selection
         const ids = this._idsInRectCached(m);
         this._applySelection(ids, op, 'box');
@@ -1470,6 +2008,8 @@ export class Viewport {
   }
 
   _clickSelect(e, op) {
+    if (this._pickSpinePoint(e)) return;
+    if (this.store.spinePts.size) this.store.setSpinePoints([]);
     const hit = this._raycastSelectable(e);
     if (!hit) { if (op === 'replace') this._applySelection([], 'replace', 'click'); return; }
     this._applySelection([hit.id], op, 'click');
@@ -1554,7 +2094,7 @@ export class Viewport {
       if (cache) cache.set(key, s);
       return s;
     };
-    for (const [id, o] of this.partObjs) if (Viewport.shapeHitsRect(get(id, o, 'part'), x0, y0, x1, y1)) out.push(id);
+    for (const [id, o] of this.partObjs) if (!(o.part && o.part.hidden) && Viewport.shapeHitsRect(get(id, o, 'part'), x0, y0, x1, y1)) out.push(id);
     for (const [id, o] of this.dummyObjs) if (Viewport.shapeHitsRect(get(id, o, 'dummy'), x0, y0, x1, y1)) out.push(id);
     return out;
   }
@@ -1735,7 +2275,7 @@ export class Viewport {
     else {
       const tmp = new THREE.Box3();
       for (const o of this.partObjs.values()) {
-        if (o.part && o.part.op === 'subtract') continue;
+        if (o.part && (o.part.op === 'subtract' || o.part.hidden)) continue;
         if (o.mesh) box.union(this._itemBox({ kind: 'part', obj: o }, tmp));
       }
     }
@@ -1751,7 +2291,7 @@ export class Viewport {
       for (const it of items) box.union(this._itemBox(it, tmp));
     } else {
       if (this.fullRoot.visible && this.full) box.expandByObject(this.full.group);
-      else for (const o of this.partObjs.values()) if (o.mesh) box.expandByObject(o.mesh);
+      else for (const o of this.partObjs.values()) if (o.mesh && !(o.part && o.part.hidden)) box.expandByObject(o.mesh);
     }
     if (box.isEmpty()) box.set(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5));
     const center = box.getCenter(new THREE.Vector3());
