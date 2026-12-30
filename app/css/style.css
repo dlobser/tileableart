@@ -251,18 +251,36 @@ input[type=color]::-webkit-color-swatch { border: 0; border-radius: 2px; }
   .swatches { grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); }
 }
 @media (max-width: 760px) {
+  /* Phones: everything is stacked and scrolls with the page, except the preview, which stays under the header so that a
+     change can be watched while it is made. It takes under half of the screen (--stage-h); --room is what is left below it.
+     main.js adds .cramped when that is too little to work in (on-screen keyboard up, phone on its side) and it scrolls away. */
+  .wb { --vh: 1vh; --stage-h: max(200px, min(92vw, calc(44 * var(--vh)))); --room: calc(100 * var(--vh) - var(--header-h) - var(--stage-h)); }
+  @supports (height: 1svh) { .wb { --vh: 1svh; } }
+  .wb { overflow: visible; overflow: clip; }   /* clip keeps the rounded corners; a hidden box would be what the preview sticks to */
   .wb-body { display: flex; flex-direction: column; height: auto; }
-  .stage { height: min(92vw, 62vh); min-height: 300px; flex: none; }
+  .stage { height: var(--stage-h); flex: none; position: sticky; top: var(--header-h); z-index: 5; box-shadow: 0 1px 0 var(--ui-line), 0 14px 18px -14px rgba(0, 0, 0, .85); }
+  .wb.cramped .stage { position: relative; top: auto; }
+  /* messages shown inside the preview: tighter, to fit the shorter box */
+  .stage-msg { padding: 12px 18px; gap: 8px; }
+  .stage-msg h3 { font-size: 18px; margin: 0; }
+  .stage-msg .btn { margin-top: 2px; }
+  #stage-need { inset: 10px; }
+  #stage-need svg { display: none; }
   .pane-left { order: 2; flex-direction: column; }
   .pane-left .pane-fixed { width: auto; max-height: none; border-right: 0; border-bottom: 1px solid var(--ui-line); overflow: visible; }
-  .pane-left .pane-scroll { flex: none; max-height: 320px; }
+  /* the list scrolls inside itself: never as tall as the room under the preview, so there is always some page left to drag */
+  .pane-left .pane-scroll { flex: none; max-height: clamp(150px, calc(var(--room) - 56px), 320px); overscroll-behavior: auto; }
   .pane-right { order: 3; border-left: 0; border-top: 1px solid var(--ui-line); }
   .pane-right .pane-scroll { overflow: visible; }
+  /* a control reached with the keyboard is scrolled to below the preview, not under it */
+  .wb:not(.cramped) :is(.pane-right, .pane-left .pane-fixed) :is(input, select, button, [tabindex]) { scroll-margin-top: calc(var(--stage-h) + 10px); }
   .wb-bar .dots, .wb-bar .title, .wb-bar .spacer, #seg-zoom { display: none; }
   .wb-bar { gap: 8px; padding: 9px 10px; }
   .studio-intro p { font-size: 14px; }
   .hud-hint { display: none; }
 }
+/* small phones: the box under the preview says the same thing, so the preview keeps only the title, the button and the samples */
+@media (max-width: 760px) and (max-height: 600px) { #stage-need > p:not(.note) { display: none; } }
 
 /* Sentences about the price show only while the paid unlock is switched on, and their free counterparts only while
    it is off. ui/unlock.js sets one of the two classes; until it has, neither kind shows. */

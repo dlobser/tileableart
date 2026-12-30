@@ -194,6 +194,15 @@ async function start() {
 
   // -------- panels
   const viewport = new Viewport(engine, stage, { onChange: hud, onInteract: hideHint });
+
+  // On a phone the preview stays under the header while the controls scroll (the 760px rules in style.css). When the
+  // screen cannot hold both, as with the on-screen keyboard up or the phone on its side, it scrolls away as it used to.
+  if (window.visualViewport) {
+    const header = $('.site-header');
+    const fit = () => wb.classList.toggle('cramped', visualViewport.height - header.offsetHeight - stage.offsetHeight < 130);
+    visualViewport.addEventListener('resize', fit);
+    fit();
+  }
   const thumbs = new Thumbs(engine);
   const library = new Library(engine, thumbs, {
     techniques: $('#techniques'), rail: $('#lib-rail'), chips: $('#lib-chips'), search: $('#lib-search'), showcase: $('#showcase'),
