@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fuga — a fugue generator in the style of J. S. Bach</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="masthead">
+  <h1>Fuga</h1>
+  <p>A fugue generator in the style of J. S. Bach</p>
+</header>
+
+<main>
+
+<!-- ───────────────────────── 1 · Subject ───────────────────────── -->
+<section class="card" aria-labelledby="h-subject">
+  <h2 id="h-subject"><span class="no">1</span> Subject</h2>
+  <p class="lede">Write the short melody that every voice of the fugue will take up in turn, or begin from an example.</p>
+
+  <div class="row setup">
+    <div class="field">
+      <label class="cap" for="key">Key</label>
+      <select id="key"></select>
+      <label class="check small"><input type="checkbox" id="key-moves" checked> <span>move the notes with the key</span></label>
+    </div>
+
+    <div class="field">
+      <span class="cap" id="cap-meter">Time signature</span>
+      <div class="timesig" role="group" aria-labelledby="cap-meter">
+        <div class="stepper big" id="num"></div>
+        <div class="stepper big" id="den"></div>
+      </div>
+      <span class="hint">top 2–16 · bottom 2, 4, 8 or 16,<br>the note values a signature can name</span>
+    </div>
+
+    <div class="field">
+      <span class="cap">Length</span>
+      <div class="stepper" id="bars"></div>
+      <span class="hint">of the subject, 1–8 measures</span>
+    </div>
+
+    <div class="field push">
+      <label class="cap" for="examples">Examples</label>
+      <select id="examples"><option value="">Load a subject…</option></select>
+      <span class="hint">replaces what is on the staff</span>
+    </div>
+  </div>
+
+  <div class="palette" id="palette" role="toolbar" aria-label="Notes and rests">
+    <div class="group"><span class="cap">Notes</span><div class="btns" id="pal-notes"></div></div>
+    <div class="group"><span class="cap">Rests</span><div class="btns" id="pal-rests"></div></div>
+    <div class="group"><span class="cap">Dotted</span><div class="btns" id="pal-dot"></div></div>
+    <div class="group"><span class="cap">Accidental</span><div class="btns" id="pal-acc"></div></div>
+    <div class="group"><span class="cap">Erase</span><div class="btns" id="pal-erase"></div></div>
+  </div>
+
+  <div class="paper editor" id="editor" aria-label="Fugue subject editor: choose a note value, then click on the staff"></div>
+
+  <div class="row under">
+    <button type="button" class="btn" id="hear"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-play" d="M4 2.5v11l9.5-5.5z"/><path class="i-stop" d="M3.5 3.5h9v9h-9z"/></svg><span>Hear the subject</span></button>
+    <p class="hint">Right-click a note to remove it. With a note selected, <kbd>↑</kbd> <kbd>↓</kbd> move it and <kbd>Delete</kbd> removes it.</p>
+    <div class="btns edit" role="group" aria-label="Edit">
+      <button type="button" class="tool text" id="undo" title="Undo (Ctrl+Z)">Undo</button>
+      <button type="button" class="tool text" id="redo" title="Redo (Ctrl+Y)">Redo</button>
+      <button type="button" class="tool text" id="clear" title="Remove every note">Clear</button>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────── 2 · Fugue ───────────────────────── -->
+<section class="card" aria-labelledby="h-fugue">
+  <h2 id="h-fugue"><span class="no">2</span> Fugue</h2>
+
+  <div class="row setup">
+    <div class="field">
+      <span class="cap" id="cap-voices">Voices</span>
+      <div class="segmented" id="voices" role="group" aria-labelledby="cap-voices">
+        <button type="button" data-v="2">2</button><button type="button" data-v="3">3</button><button type="button" data-v="4">4</button>
+      </div>
+    </div>
+    <div class="field grow">
+      <label class="cap" for="measures">Length in measures</label>
+      <div class="pair">
+        <input type="number" id="measures" min="4" max="128" step="1" value="24">
+        <input type="range" id="measures-range" min="4" max="128" step="1" value="24" aria-label="Length in measures">
+      </div>
+      <span class="hint" id="min-note"></span>
+    </div>
+  </div>
+
+  <fieldset class="elements">
+    <legend class="cap">Fugal elements</legend>
+    <div class="grid" id="elements"></div>
+  </fieldset>
+
+  <div class="row compose">
+    <button type="button" class="btn primary" id="generate">Generate fugue</button>
+    <label class="seed" for="seed">Seed <input type="number" id="seed" min="0" max="4294967295" step="1" placeholder="new each time"></label>
+    <p class="hint" id="seed-note">Each press composes a new variation. Fill in a seed to get the same one again.</p>
+  </div>
+  <p class="error" id="error" role="alert" hidden></p>
+</section>
+
+<!-- ───────────────────────── 3 · The fugue ───────────────────────── -->
+<section class="card result" id="result" aria-labelledby="h-result" hidden>
+  <div class="titleline">
+    <h2 id="h-result"><span class="no">3</span> <span id="result-title">The fugue</span></h2>
+    <p class="hint" id="result-seed"></p>
+  </div>
+  <ul class="warnings" id="warnings" hidden></ul>
+
+  <div class="transport" id="transport" role="group" aria-label="Playback">
+    <div class="keys">
+      <button type="button" id="play" title="Play (Space)" aria-label="Play"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2v12l10-6z"/></svg></button>
+      <button type="button" id="pause" title="Pause (Space)" aria-label="Pause"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg></button>
+      <button type="button" id="stop" title="Stop" aria-label="Stop"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h10v10H3z"/></svg></button>
+    </div>
+    <div class="field inst"><label class="cap" for="instrument">Instrument</label><select id="instrument"></select></div>
+    <div class="field">
+      <label class="cap" for="bpm">Tempo, beats per minute</label>
+      <div class="pair tempo"><span id="beat-unit">quarter</span> = <input type="number" id="bpm" min="30" max="200" step="1" value="80"><input type="range" id="bpm-range" min="30" max="200" step="1" value="80" aria-label="Tempo"></div>
+    </div>
+    <div class="field"><label class="cap" for="volume">Volume</label><input type="range" id="volume" min="0" max="100" value="85"></div>
+    <div class="field"><label class="cap" for="expression" title="Phrasing, dynamics and flexibility of tempo">Expression <output id="expression-out">80 %</output></label><input type="range" id="expression" min="0" max="100" value="80"></div>
+    <p class="readout" id="readout"></p>
+  </div>
+
+  <div class="panelhead">
+    <h3>How the voices relate</h3>
+    <div class="segmented small" id="viz-mode" role="group" aria-label="Colour the picture by">
+      <button type="button" data-v="voice">Voices</button><button type="button" data-v="theme">Themes</button>
+    </div>
+  </div>
+  <div class="viz" id="viz"></div>
+
+  <div class="panelhead">
+    <h3>Score</h3>
+    <div class="legend" id="legend" aria-hidden="true"></div>
+    <label class="check small"><input type="checkbox" id="colour" checked> <span>colour the voices</span></label>
+    <label class="check small"><input type="checkbox" id="follow" checked> <span>follow playback</span></label>
+    <div class="segmented small" id="score-mode" role="group" aria-label="Score layout">
+      <button type="button" data-v="open">Open score</button><button type="button" data-v="keyboard">Keyboard score</button>
+    </div>
+  </div>
+  <div class="paper score" id="score" tabindex="0" aria-label="Score; click to move the playback position"></div>
+</section>
+
+</main>
+
+<script src="js/core.js"></script>
+<script src="js/fugue.js"></script>
+<script src="js/notation.js"></script>
+<script src="js/editor.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/visualizer.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
